@@ -823,6 +823,159 @@ fn refuses_small_bundles_that_become_huge() {
     }
 }
 
+/// The same numbers every time for the same start.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % limit
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())].clone()
+    }
+}
+
+const BAD_NAMES: &[&str] = &[
+    "../outside",
+    "/outside",
+    "a/../../outside",
+    ".git/config",
+    ".git/hooks/post-checkout",
+    ".GIT/config",
+    "C:/outside",
+    "",
+    "README.md",
+    "src/main.txt/x",
+    ".claude/settings.local.json",
+];
+
+/// The places of all values in some JSON.
+fn places(value: &Value, at: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .for_each(|(key, v)| places(v, &format!("{at}/{key}"), out)),
+        Value::Array(list) => list
+            .iter()
+            .enumerate()
+            .for_each(|(n, v)| places(v, &format!("{at}/{n}"), out)),
+        _ => {}
+    }
+    out.push(at.to_owned());
+}
+
+/// Damages the contents or the description of a bundle.
+fn damage(forge: &mut Forge, random: &mut Random) {
+    let index = random.below(forge.files.len());
+    let other = random.pick(&forge.files);
+    let (name, data) = &mut forge.files[index];
+    match random.below(10) {
+        0 => *name = random.pick(BAD_NAMES).to_owned(),
+        1 => {
+            let folder = name.split('/').next().unwrap().to_owned();
+            *name = format!("{folder}/{}", random.pick(BAD_NAMES));
+        }
+        2 => *data = other.1,
+        3 => data.truncate(random.below(data.len() + 1)),
+        4 | 5 if !data.is_empty() => {
+            let at = random.below(data.len());
+            data[at] = random.pick(b"\0\n/ \"{}-+@09\xff");
+        }
+        6 | 7 => {
+            // Names in patches and paths in chats.
+            let text = String::from_utf8_lossy(data).into_owned();
+            let old = ["both.txt", "new name.txt", "data.bin", "100644", "cwd", A];
+            let new = random.pick(&[BAD_NAMES, &["120000", "160000", "040000"]].concat());
+            let old = random.pick(&old);
+            if text.contains(old) {
+                *data = text.replace(old, new).into_bytes();
+            }
+        }
+        _ => {}
+    }
+    forge.update_hashes();
+    if random.below(2) == 0 {
+        let mut all = Vec::new();
+        places(&forge.manifest, "", &mut all);
+        let from = forge.manifest.pointer(&random.pick(&all)).unwrap().clone();
+        let numbers = [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(u64::MAX),
+            json!([]),
+            from,
+        ];
+        let value = match random.below(2) {
+            0 => json!(random.pick(BAD_NAMES)),
+            _ => random.pick(&numbers),
+        };
+        *forge.manifest.pointer_mut(&random.pick(&all)).unwrap() = value;
+    }
+}
+
+/// Set `CARRYON_ROUNDS` to try more.
+#[test]
+fn survives_random_damage() {
+    let rounds = std::env::var("CARRYON_ROUNDS").map_or(60, |n| n.parse().unwrap());
+    let one = busy_lab(false);
+    let good = Forge::from(&one.pack());
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let good = &good;
+            scope.spawn(move || {
+                let mut results = [0; 3];
+                let mut two = Lab::new();
+                let before = two.view(&[]);
+                for round in (thread..rounds).step_by(4) {
+                    let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ (round as u64 + 1));
+                    let mut forge = Forge {
+                        manifest: good.manifest.clone(),
+                        files: good.files.clone(),
+                    };
+                    damage(&mut forge, &mut random);
+                    forge.save(&two.bundle());
+                    let target = two.base.join("new");
+                    let Ok(bundle) = two.open() else {
+                        results[0] += 1;
+                        assert_eq!(two.view(&[]), before, "round {round}");
+                        continue;
+                    };
+                    let mut options = two.unpack_options(&target);
+                    options.replace = true;
+                    let done = carryon_core::unpack::plan(&bundle, &options)
+                        .and_then(|plan| plan.apply(&bundle, &mut |_| true));
+                    if done.is_err() {
+                        results[1] += 1;
+                        assert_eq!(two.view(&[]), before, "round {round}");
+                        continue;
+                    }
+                    results[2] += 1;
+                    for name in two.view(&[]).keys().filter(|n| !before.contains_key(*n)) {
+                        let inside = ["new", "claude", "codex"].iter().any(|f| {
+                            name.strip_prefix(f)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                        });
+                        assert!(inside, "round {round}: {name}");
+                    }
+                    assert!(!target.join(".git/hooks/post-checkout").exists());
+                    take_back(&two).unwrap_or_else(|e| panic!("round {round}: {e}"));
+                    assert_eq!(two.view(&[]), before, "round {round}");
+                    two = Lab::new();
+                }
+                println!(
+                    "refused {}, failed {}, done {}",
+                    results[0], results[1], results[2]
+                );
+            });
+        }
+    });
+}
+
 #[test]
 fn keeps_three_private_backups() {
     let one = Lab::with_repo();

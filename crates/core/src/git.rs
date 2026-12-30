@@ -1,0 +1,508 @@
+//! Reads Git state through the system `git`, always with argument lists and
+//! never through a shell. Nothing here writes to the repository or uses the
+//! network.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::project::canonical;
+use crate::remote;
+use crate::warning::{Warning, WarningCode, count, list};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl fmt::Display for GitOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::CherryPick => "cherry pick",
+            Self::Revert => "revert",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remote {
+    pub name: String,
+    /// Never contains credentials.
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitState {
+    /// `None` before the first commit.
+    pub head: Option<String>,
+    /// `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// `None` when there is no remote that another computer could clone.
+    pub remote: Option<Remote>,
+    /// Commits on HEAD that the remote does not have, as of the last fetch.
+    pub unpushed_commits: u64,
+    pub staged: Vec<String>,
+    pub unstaged: Vec<String>,
+    /// Untracked files that are not ignored.
+    pub untracked: Vec<String>,
+    pub operation: Option<GitOperation>,
+    pub unmerged: Vec<String>,
+    #[serde(skip)]
+    pub(crate) commits_size: u64,
+    #[serde(skip)]
+    pub(crate) warnings: Vec<Warning>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Git {
+    root: PathBuf,
+}
+
+impl Git {
+    /// Finds the repository that contains `dir`.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let here = Self {
+            root: dir.to_path_buf(),
+        };
+        let found = here.output(
+            "find the repository",
+            &["rev-parse", "--is-bare-repository"],
+        );
+        match found {
+            Ok(out) if out.starts_with(b"true") => {
+                return Err(Error::BareRepository(dir.to_path_buf()));
+            }
+            Ok(_) => {}
+            Err(Error::GitFailed { stderr, .. }) if stderr.contains("not a git repository") => {
+                return Err(Error::NotARepository(dir.to_path_buf()));
+            }
+            Err(e) => return Err(e),
+        }
+        let top = here.text("find the repository", &["rev-parse", "--show-toplevel"])?;
+        Ok(Self {
+            root: canonical(Path::new(&top))?,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            // These can point Git at another repository or change its output.
+            let keep = [
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "GIT_CONFIG_NOSYSTEM",
+                "GIT_CEILING_DIRECTORIES",
+                "GIT_EXEC_PATH",
+            ];
+            if name
+                .to_str()
+                .is_some_and(|n| n.starts_with("GIT_") && !keep.contains(&n))
+            {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(&self.root)
+            .env("LC_ALL", "C")
+            // Do not refresh the index file: a scan must not write anything.
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            // No network: a partial clone could otherwise download objects.
+            .env("GIT_ALLOW_PROTOCOL", "none")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["--no-pager", "-c", "core.fsmonitor=false"])
+            .args(["-c", "core.quotePath=false"])
+            .args(args)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Runs Git and returns whether it succeeded, with both outputs.
+    fn run(&self, args: &[&str]) -> Result<std::process::Output> {
+        self.command(args).output().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => Error::GitNotInstalled,
+            _ => Error::io("run git in", &self.root)(e),
+        })
+    }
+
+    fn output(&self, action: &'static str, args: &[&str]) -> Result<Vec<u8>> {
+        let out = self.run(args)?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        Err(Error::GitFailed {
+            action,
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        })
+    }
+
+    fn text(&self, action: &'static str, args: &[&str]) -> Result<String> {
+        let out =
+            String::from_utf8(self.output(action, args)?).map_err(|_| Error::GitOutput(action))?;
+        Ok(out.trim_end_matches(['\n', '\r']).to_owned())
+    }
+
+    /// Like `text`, but a failure means that the value does not exist.
+    fn optional(&self, args: &[&str]) -> Result<Option<String>> {
+        let out = self.run(args)?;
+        let text = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
+        Ok((out.status.success() && !text.is_empty()).then_some(text))
+    }
+
+    fn number(&self, action: &'static str, args: &[&str]) -> Result<u64> {
+        self.text(action, args)?
+            .parse()
+            .map_err(|_| Error::GitOutput(action))
+    }
+
+    /// Every path that Git tracks.
+    pub(crate) fn tracked(&self) -> Result<BTreeSet<String>> {
+        let out = self.output("list tracked files", &["ls-files", "-z"])?;
+        Ok(fields(&out).collect())
+    }
+
+    /// Other checkouts of the same repository that lie inside this one.
+    pub(crate) fn inner_worktrees(&self) -> Result<Vec<PathBuf>> {
+        let out = self.text("list worktrees", &["worktree", "list", "--porcelain"])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.strip_prefix("worktree "))
+            .filter_map(|p| canonical(Path::new(p)).ok())
+            .filter(|p| *p != self.root && p.starts_with(&self.root))
+            .collect())
+    }
+
+    pub fn state(&self) -> Result<GitState> {
+        let mut warnings = Vec::new();
+        let head = self.optional(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+        let branch = self.optional(&["symbolic-ref", "--short", "--quiet", "HEAD"])?;
+        let operation = self.operation()?;
+        if let Some(operation) = operation {
+            warnings.push(Warning::new(
+                WarningCode::GitOperationInProgress,
+                format!("A {operation} is in progress. Finish or abort it before packing."),
+            ));
+        }
+        let changes = self.changes()?;
+        if !changes.unmerged.is_empty() {
+            warnings.push(Warning::new(
+                WarningCode::UnmergedFiles,
+                format!(
+                    "These files have unresolved conflicts: {}. Resolve them before packing.",
+                    list(&changes.unmerged)
+                ),
+            ));
+        }
+        if !changes.nested.is_empty() {
+            warnings.push(Warning::new(
+                WarningCode::FileSkipped,
+                format!(
+                    "Other Git repositories inside this one are not included: {}.",
+                    list(&changes.nested)
+                ),
+            ));
+        }
+        if !changes.unreadable.is_empty() {
+            warnings.push(Warning::new(
+                WarningCode::FileSkipped,
+                format!(
+                    "Untracked files whose names are not valid Unicode are not included: {}.",
+                    list(&changes.unreadable)
+                ),
+            ));
+        }
+        let remote = self.remote(branch.as_deref(), &mut warnings)?;
+        let (unpushed_commits, commits_size) = match &head {
+            Some(_) => self.unpushed(remote.as_ref())?,
+            None => (0, 0),
+        };
+        if let Some(remote) = &remote {
+            self.warn_other_branches(branch.as_deref(), remote, &mut warnings)?;
+        }
+        self.warn_untransferable(&changes, &mut warnings)?;
+        Ok(GitState {
+            head,
+            branch,
+            remote,
+            unpushed_commits,
+            staged: changes.staged,
+            unstaged: changes.unstaged,
+            untracked: changes.untracked,
+            operation,
+            unmerged: changes.unmerged,
+            commits_size,
+            warnings,
+        })
+    }
+
+    fn operation(&self) -> Result<Option<GitOperation>> {
+        for (file, operation) in [
+            ("rebase-merge", GitOperation::Rebase),
+            ("rebase-apply", GitOperation::Rebase),
+            ("MERGE_HEAD", GitOperation::Merge),
+            ("CHERRY_PICK_HEAD", GitOperation::CherryPick),
+            ("REVERT_HEAD", GitOperation::Revert),
+        ] {
+            // Asking Git gives the right place in linked worktrees too.
+            let path = self.text(
+                "check for unfinished operations",
+                &["rev-parse", "--git-path", file],
+            )?;
+            if self.root.join(path).exists() {
+                return Ok(Some(operation));
+            }
+        }
+        Ok(None)
+    }
+
+    fn changes(&self) -> Result<Changes> {
+        let action = "read the status";
+        let out = self.output(
+            action,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+            ],
+        )?;
+        let mut changes = Changes::default();
+        for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let raw = |from: usize| record.splitn(from + 1, |b| *b == b' ').nth(from);
+            let path = |from: usize| {
+                raw(from)
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .ok_or(Error::GitOutput(action))
+            };
+            match record[0] {
+                b'1' => {
+                    let path = path(8)?;
+                    let (x, y) = (record.get(2), record.get(3));
+                    if x.is_some_and(|x| *x != b'.') {
+                        changes.staged.push(path.clone());
+                    }
+                    if y.is_some_and(|y| *y != b'.') {
+                        changes.unstaged.push(path);
+                    }
+                }
+                b'u' => changes.unmerged.push(path(10)?),
+                b'?' => {
+                    let path = path(1)?;
+                    if raw(1).is_some_and(|p| std::str::from_utf8(p).is_err()) {
+                        changes.unreadable.push(path);
+                    } else if path.ends_with('/') {
+                        changes.nested.push(path);
+                    } else {
+                        changes.untracked.push(path);
+                    }
+                }
+                _ => return Err(Error::GitOutput(action)),
+            }
+        }
+        Ok(changes)
+    }
+
+    /// The remote another computer should clone: the one the branch follows,
+    /// then `origin`, then the first one.
+    fn remote(&self, branch: Option<&str>, warnings: &mut Vec<Warning>) -> Result<Option<Remote>> {
+        let names = self.text("list remotes", &["remote"])?;
+        let names: Vec<&str> = names.lines().collect();
+        let followed = match branch {
+            Some(b) => self.optional(&["config", "--get", &format!("branch.{b}.remote")])?,
+            None => None,
+        };
+        let Some(name) = followed
+            .as_deref()
+            .into_iter()
+            .chain(["origin"])
+            .find(|n| names.contains(n))
+            .or(names.first().copied())
+        else {
+            return Ok(None);
+        };
+        let url = self.optional(&["remote", "get-url", "--", name])?;
+        let url = url.as_deref().and_then(remote::sanitize);
+        if url.is_none() {
+            // The address itself could hold a password, so do not repeat it.
+            warnings.push(Warning::new(
+                WarningCode::RemoteNotTransferable,
+                format!(
+                    "The remote '{name}' is not an https or ssh address, so another computer \
+                     cannot be told to clone it. The full history will be packed instead."
+                ),
+            ));
+        }
+        Ok(url.map(|url| Remote {
+            name: name.to_owned(),
+            url,
+        }))
+    }
+
+    fn unpushed(&self, remote: Option<&Remote>) -> Result<(u64, u64)> {
+        let known = remote.map(|r| format!("--remotes={}", r.name));
+        let mut range = vec!["HEAD"];
+        if let Some(known) = &known {
+            range.extend(["--not", known]);
+        } else {
+            range.extend(["--branches", "--tags"]);
+        }
+        let with = |first: &[&'static str]| [first, &range].concat();
+        let commits = self.number("count unpushed commits", &with(&["rev-list", "--count"]))?;
+        if commits == 0 {
+            return Ok((0, 0));
+        }
+        // Only an estimate, and older Git versions cannot give it.
+        let size = self
+            .optional(&with(&["rev-list", "--disk-usage", "--objects"]))?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Ok((commits, size))
+    }
+
+    fn warn_other_branches(
+        &self,
+        current: Option<&str>,
+        remote: &Remote,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<()> {
+        let action = "list branches";
+        let known = format!("--remotes={}", remote.name);
+        let refs = self.text(
+            action,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        )?;
+        let mut unpushed = Vec::new();
+        for full in refs.lines() {
+            let name = full.trim_start_matches("refs/heads/");
+            if Some(name) == current {
+                continue;
+            }
+            let args = ["rev-list", "-n", "1", full, "--not", "HEAD", &known];
+            if self.optional(&args)?.is_some() {
+                unpushed.push(name.to_owned());
+            }
+        }
+        if !unpushed.is_empty() {
+            warnings.push(Warning::new(
+                WarningCode::OtherBranchesUnpushed,
+                format!(
+                    "Only the current branch is included. Other branches also have unpushed \
+                     commits: {}.",
+                    list(&unpushed)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn warn_untransferable(&self, changes: &Changes, warnings: &mut Vec<Warning>) -> Result<()> {
+        let staged = self.output("list submodules", &["ls-files", "-s", "-z"])?;
+        let submodules: Vec<String> = fields(&staged)
+            .filter(|r| r.starts_with("160000 "))
+            .filter_map(|r| r.split_once('\t').map(|(_, path)| path.to_owned()))
+            .collect();
+        if !submodules.is_empty() {
+            warnings.push(Warning::new(
+                WarningCode::Submodules,
+                format!(
+                    "Work inside submodules is not included: {}.",
+                    list(&submodules)
+                ),
+            ));
+        }
+
+        let lfs = self.output(
+            "list Git LFS files",
+            &["ls-files", "-z", "--", ":(attr:filter=lfs)"],
+        )?;
+        let lfs: Vec<String> = fields(&lfs).collect();
+        if !lfs.is_empty() {
+            let changed: Vec<String> = lfs
+                .into_iter()
+                .filter(|p| changes.staged.contains(p) || changes.unstaged.contains(p))
+                .collect();
+            let message = if changed.is_empty() {
+                "This repository uses Git LFS. LFS files are not included, so run 'git lfs pull' \
+                 on the other computer."
+                    .to_owned()
+            } else {
+                format!(
+                    "Your changes to these Git LFS files will be LOST, because only their \
+                     pointers can be packed: {}. Push them or copy them yourself.",
+                    list(&changed)
+                )
+            };
+            warnings.push(Warning::new(WarningCode::LfsChanges, message));
+        }
+
+        let stashes = self
+            .optional(&["stash", "list", "--format=%H"])?
+            .map_or(0, |s| s.lines().count());
+        if stashes > 0 {
+            warnings.push(Warning::new(
+                WarningCode::Stashes,
+                format!(
+                    "{} will not be included.",
+                    count(stashes, "Git stash", "Git stashes")
+                ),
+            ));
+        }
+
+        // `S` is skip-worktree and lower case is assume-unchanged. Git does not
+        // report changes to these files, so they would be left behind silently.
+        let flags = self.output("list tracked files", &["ls-files", "-v", "-z"])?;
+        let hidden: Vec<String> = fields(&flags)
+            .filter_map(|r| r.split_once(' ').map(|(t, p)| (t.to_owned(), p.to_owned())))
+            .filter(|(tag, path)| {
+                let hidden = tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase());
+                hidden && self.root.join(path).exists()
+            })
+            .map(|(_, path)| path)
+            .collect();
+        if !hidden.is_empty() {
+            warnings.push(Warning::new(
+                WarningCode::HiddenChanges,
+                format!(
+                    "Git was told to ignore changes to these files, so any changes will not be \
+                     included: {}.",
+                    list(&hidden)
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    staged: Vec<String>,
+    unstaged: Vec<String>,
+    unmerged: Vec<String>,
+    untracked: Vec<String>,
+    nested: Vec<String>,
+    unreadable: Vec<String>,
+}
+
+fn fields(out: &[u8]) -> impl Iterator<Item = String> {
+    out.split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+}

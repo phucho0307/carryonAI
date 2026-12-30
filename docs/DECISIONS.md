@@ -66,6 +66,10 @@ them or run `git stash -u` on A first. Committing before you switch avoids this.
 ## Limits and storage
 
 - At most 200,000 files and 10 GiB before compression, adjustable with flags.
+- The same limits count for the files that come out of the packed Git history. A few kilobytes of
+  history can describe billions of files. This is counted before any of them is written.
+- Names that some systems treat as another name are refused, or treated as that other name: Windows
+  short names such as `CLAUDE~1`, and names with invisible characters.
 - `undo` keeps the last 3 backups in a private folder outside the project: `CARRYON_STATE_DIR`,
   or `~/.local/state/carryon` on Linux, `~/Library/Application Support/carryon` on macOS, and
   `%LOCALAPPDATA%\carryon` on Windows. Backups of env files and chats are not encrypted.

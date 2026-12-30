@@ -2,8 +2,10 @@
 
 ## Report a problem
 
-Please do not open a public issue. Use **Security → Report a vulnerability** on the GitHub page of
-this project. Never attach a real `.carryon` file, chat, or env file.
+Please do not describe the problem in a public issue. Use **Security → Report a vulnerability** on
+the GitHub page of this project. If that button is not there, open an issue that only says that you
+found a security problem, without details, and wait for an answer. Never attach a real `.carryon`
+file, chat, or env file.
 
 ## What a `.carryon` file holds
 

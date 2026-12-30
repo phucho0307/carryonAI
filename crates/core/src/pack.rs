@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::agent::AgentFile;
 use crate::envfiles::ProjectFile;
 use crate::git::{Git, GitState};
+use crate::hash::Hashed;
 use crate::manifest::{
     AgentInfo, Commits, Entry, EntryKind, FORMAT_VERSION, GitInfo, MANIFEST_NAME, Manifest,
     SessionInfo, Source,
@@ -191,6 +191,8 @@ impl PackPlan {
         let bundle = self.git.bundle(&self.state, full)?;
         let mut commits = Commits::None;
         let mut requires = Vec::new();
+        let mut newest = Vec::new();
+        let mut refs = Vec::new();
         if let Some(bundle) = bundle {
             commits = if full {
                 Commits::Full
@@ -198,6 +200,8 @@ impl PackPlan {
                 Commits::Unpushed
             };
             requires = bundle.requires;
+            newest = bundle.newest;
+            refs = bundle.refs;
             items.push(Item::git(
                 "git/commits.bundle",
                 EntryKind::GitBundle,
@@ -284,11 +288,17 @@ impl PackPlan {
                 remote: self.state.remote.clone(),
                 commits,
                 requires,
+                roots: self.git.roots()?,
+                newest,
+                refs,
             },
             agents,
             runtimes: self.report.runtimes.clone(),
             entries,
         };
+        // The same check as when opening, so a bundle that cannot be opened is
+        // never made.
+        manifest.validate().map_err(Error::UnsafeBundle)?;
         Ok((manifest, items))
     }
 }
@@ -373,6 +383,16 @@ impl Item {
 
     fn describe(&mut self) -> Result<Entry> {
         let name = self.name();
+        // Chat tools sort by this. For other files it would only be a detail
+        // about you that nobody needs.
+        let modified = match &self.from {
+            From::Disk { path, .. } if self.kind == EntryKind::Session => path
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| Timestamp::try_from(t).ok()),
+            _ => None,
+        };
         let (reader, executable) = self.open()?;
         let mut input = Hashed::new(BufReader::with_capacity(1 << 16, reader));
         io::copy(&mut input, &mut io::sink()).map_err(Error::io("read", name))?;
@@ -383,6 +403,7 @@ impl Item {
             size,
             sha256,
             executable: executable && self.kind == EntryKind::Untracked,
+            modified,
         })
     }
 }
@@ -396,37 +417,6 @@ fn is_executable(metadata: &std::fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_: &std::fs::Metadata) -> bool {
     false
-}
-
-/// Hashes and counts everything that is read through it.
-struct Hashed<R> {
-    inner: R,
-    hash: Sha256,
-    size: u64,
-}
-
-impl<R: Read> Hashed<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hash: Sha256::new(),
-            size: 0,
-        }
-    }
-
-    fn finish(self) -> (u64, String) {
-        let hash = self.hash.finalize();
-        (self.size, hash.iter().map(|b| format!("{b:02x}")).collect())
-    }
-}
-
-impl<R: Read> Read for Hashed<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.hash.update(&buf[..n]);
-        self.size += n as u64;
-        Ok(n)
-    }
 }
 
 fn write_bundle(

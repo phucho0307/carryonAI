@@ -3,23 +3,25 @@
 mod claude;
 mod codex;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::entry_path;
+use crate::manifest::SessionInfo;
 use crate::project::Project;
+use crate::rewrite::Fields;
 use crate::warning::{Warning, WarningCode, list};
 use crate::{Error, Result};
 
 pub use claude::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentKind {
     ClaudeCode,
@@ -33,6 +35,21 @@ impl fmt::Display for AgentKind {
             Self::Codex => "Codex",
         })
     }
+}
+
+impl AgentKind {
+    /// Whether the files of a chat are exactly where this tool puts them.
+    pub(crate) fn valid_entries(self, session: &SessionInfo) -> bool {
+        match self {
+            Self::ClaudeCode => claude::valid_entries(session),
+            Self::Codex => codex::valid_entries(session),
+        }
+    }
+}
+
+pub(crate) fn valid_memory_entry(path: &str) -> bool {
+    path.strip_prefix(claude::MEMORY)
+        .is_some_and(|p| !p.is_empty())
 }
 
 /// One chat. Holds facts about it, never its title or contents.
@@ -172,6 +189,34 @@ pub trait AgentAdapter {
     /// Finds the chats of `project`. `excluded` lists folders inside the
     /// project that belong to something else, such as other Git worktrees.
     fn discover(&self, project: &Project, excluded: &[PathBuf]) -> Result<Discovery>;
+
+    /// The folder this tool keeps its data in.
+    fn root(&self) -> &Path;
+
+    /// The fields of its files that hold paths and chat ids.
+    fn fields(&self) -> Fields;
+
+    /// Where a file from a bundle belongs, below `root`. `project` is the
+    /// project folder on this computer and `id` the id the chat will have.
+    /// `None` when the file cannot be stored for this chat.
+    fn destination(
+        &self,
+        project: &str,
+        session: &SessionInfo,
+        entry: &str,
+        id: &str,
+    ) -> Option<String>;
+
+    /// The files of tools that find a chat by its id alone, by id. Such a tool
+    /// must not get a second file with the same id.
+    fn stored(&self) -> Result<BTreeMap<String, String>> {
+        Ok(BTreeMap::new())
+    }
+
+    /// Where a memory file from a bundle belongs, below `root`.
+    fn memory_destination(&self, _project: &str, _entry: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Where each chat tool keeps its data.

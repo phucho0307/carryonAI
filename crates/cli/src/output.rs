@@ -3,9 +3,11 @@ use std::io::{self, Write};
 use carryon_core::agent::{Discovery, Session};
 use carryon_core::envfiles::ProjectFile;
 use carryon_core::git::GitState;
+use carryon_core::manifest::{EntryKind, Manifest};
 use carryon_core::pack::{PackPlan, PackReport};
 use carryon_core::runtime::{Runtime, Runtimes};
 use carryon_core::scan::ScanReport;
+use carryon_core::unpack::{ChatAction, CodePlan, FileAction, UnpackPlan};
 use carryon_core::warning::Warning;
 
 const SHOWN: usize = 10;
@@ -64,6 +66,133 @@ pub fn packed(out: &mut impl Write, report: &PackReport) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// What an unpack will change.
+pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan) -> io::Result<()> {
+    let source = &manifest.source;
+    let made = manifest.created_at.strftime("%Y-%m-%d %H:%M UTC");
+    writeln!(
+        out,
+        "From     {} ({}), packed {made}",
+        name(&source.project_path),
+        name(&source.os)
+    )?;
+    let new = if plan.creates_target { " (new)" } else { "" };
+    writeln!(
+        out,
+        "To       {}{new}",
+        name(&plan.target.to_string_lossy())
+    )?;
+
+    writeln!(out, "\nCode")?;
+    let branch = match &plan.branch {
+        Some(branch) => format!("branch {}", name(branch)),
+        None => "a commit without a branch".into(),
+    };
+    match &plan.code {
+        CodePlan::LeftOut => writeln!(out, "  left alone")?,
+        CodePlan::Clone { remote } => {
+            writeln!(out, "  clone {}", name(&remote.url))?;
+            writeln!(out, "  This is the only step that uses the network.")?;
+        }
+        CodePlan::Restore => writeln!(out, "  restore the history from the file")?,
+        CodePlan::NewRepository => writeln!(out, "  start a repository without commits")?,
+        CodePlan::AlreadyThere => writeln!(out, "  already the same")?,
+        CodePlan::KeepNewer => writeln!(out, "  left alone, because it is newer here")?,
+        CodePlan::Update {
+            commits,
+            changes,
+            leaves,
+        } => {
+            match commits {
+                Some(n) => writeln!(out, "  add {}", plural(*n, "new commit", "new commits"))?,
+                None => writeln!(out, "  add many new commits")?,
+            }
+            if *changes {
+                writeln!(out, "  bring over changes that are not committed")?;
+            }
+            if let Some(leaves) = leaves {
+                writeln!(out, "  leave {} and switch to {branch}", name(leaves))?;
+            }
+        }
+    }
+    if !matches!(
+        plan.code,
+        CodePlan::LeftOut | CodePlan::AlreadyThere | CodePlan::KeepNewer
+    ) {
+        writeln!(out, "  put {branch} in place")?;
+    }
+
+    for (title, kind) in [
+        ("New files", EntryKind::Untracked),
+        ("Env files (values are never shown)", EntryKind::Env),
+        ("Other files", EntryKind::Included),
+        (
+            "Claude Code memory, which guides new chats",
+            EntryKind::Memory,
+        ),
+    ] {
+        let files: Vec<_> = plan.files.iter().filter(|f| f.kind == kind).collect();
+        if files.is_empty() {
+            continue;
+        }
+        writeln!(out, "\n{title}")?;
+        for file in files.iter().take(SHOWN) {
+            let action = match file.action {
+                FileAction::Add => "add",
+                FileAction::AlreadyThere => "same",
+                FileAction::KeepYours => "keep yours",
+                FileAction::Replace => "replace",
+            };
+            writeln!(out, "  {action:<10}  {}", name(&file.path))?;
+        }
+        if files.len() > SHOWN {
+            writeln!(out, "  and {} more", files.len() - SHOWN)?;
+        }
+    }
+
+    if !plan.chats.is_empty() {
+        writeln!(out, "\nChats")?;
+    }
+    for chat in plan.chats.iter().take(SHOWN) {
+        let action = match &chat.action {
+            ChatAction::Add => "add".into(),
+            ChatAction::AlreadyThere => "same".into(),
+            ChatAction::Update => "add its newer messages".into(),
+            ChatAction::KeepNewer => "keep yours, it is newer".into(),
+            ChatAction::AddCopy { new_id } => {
+                format!("changed on both computers, add as {new_id}")
+            }
+            ChatAction::HasCopy { new_id } => {
+                format!("changed on both computers, already here as {new_id}")
+            }
+        };
+        writeln!(out, "  {}  {}  {action}", chat.agent, chat.id)?;
+    }
+    if plan.chats.len() > SHOWN {
+        writeln!(out, "  and {} more", plan.chats.len() - SHOWN)?;
+    }
+
+    let tools = Runtimes {
+        required: plan.required.clone(),
+        installs: plan.installs.clone(),
+        installed: Vec::new(),
+    };
+    runtimes(out, &tools)?;
+    for i in &plan.other_computer {
+        let version = name(&i.version);
+        writeln!(
+            out,
+            "  {}  {version} on the other computer",
+            label(i.runtime)
+        )?;
+    }
+    if !plan.missing_programs.is_empty() {
+        let missing = plan.missing_programs.join(", ");
+        writeln!(out, "  Not found on this computer: {}", name(&missing))?;
+    }
+    warnings(out, &plan.warnings)
 }
 
 pub fn scan(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
@@ -169,14 +298,17 @@ fn describe(session: &Session) -> String {
     line
 }
 
+fn label(runtime: Runtime) -> &'static str {
+    match runtime {
+        Runtime::Node => "Node  ",
+        Runtime::Python => "Python",
+    }
+}
+
 fn runtimes(out: &mut impl Write, found: &Runtimes) -> io::Result<()> {
     if found.required.is_empty() && found.installs.is_empty() {
         return Ok(());
     }
-    let label = |runtime| match runtime {
-        Runtime::Node => "Node  ",
-        Runtime::Python => "Python",
-    };
     writeln!(out, "\nTools")?;
     for r in &found.installed {
         writeln!(

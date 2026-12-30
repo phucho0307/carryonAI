@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::entry_path;
 use crate::project::Project;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -85,6 +86,78 @@ const LOCKFILES: &[(&str, &str, Runtime, &str)] = &[
     ("Pipfile.lock", "pipenv", Runtime::Python, "pipenv sync"),
 ];
 
+const PIP_FILE: &str = "requirements.txt";
+const PIP_COMMAND: &str = "python -m pip install -r requirements.txt";
+const YARN_COMMAND: &str = "yarn install --immutable";
+
+/// Whether this is a suggestion that `detect` could make. A bundle could
+/// otherwise show any command as the one to run.
+pub(crate) fn is_known_install(install: &Install) -> bool {
+    let (folder, name) = install
+        .source
+        .rsplit_once('/')
+        .unwrap_or(("", &install.source));
+    let command = install.command.join(" ");
+    let known = |manager: &str, runtime, expected: &str| {
+        install.manager == manager && install.runtime == runtime && command == expected
+    };
+    let matches = if name == PIP_FILE {
+        known("pip", Runtime::Python, PIP_COMMAND)
+    } else {
+        LOCKFILES.iter().any(|(file, manager, runtime, expected)| {
+            *file == name
+                && (known(manager, *runtime, expected)
+                    || (*manager == "yarn" && known(manager, *runtime, YARN_COMMAND)))
+        })
+    };
+    matches && install.folder == folder && entry_path::check(&install.source).is_ok()
+}
+
+/// What is needed but not found on this computer.
+pub(crate) fn missing(runtimes: &Runtimes) -> Vec<String> {
+    let mut out = Vec::new();
+    let used = runtimes.required.iter().map(|r| r.runtime);
+    let used: BTreeSet<Runtime> = used
+        .chain(runtimes.installs.iter().map(|i| i.runtime))
+        .collect();
+    for runtime in used {
+        if installed(runtime).is_none() {
+            out.push(
+                match runtime {
+                    Runtime::Node => "Node.js",
+                    Runtime::Python => "Python",
+                }
+                .to_owned(),
+            );
+        }
+    }
+    let managers: BTreeSet<&str> = runtimes
+        .installs
+        .iter()
+        .map(|i| i.manager.as_str())
+        // This one comes with Python and is not run by its own name.
+        .filter(|m| *m != "pip")
+        .collect();
+    let absent = managers.into_iter().filter(|m| !on_path(m));
+    out.extend(absent.map(str::to_owned));
+    out
+}
+
+/// Looks for a program without running it.
+fn on_path(program: &str) -> bool {
+    let endings: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ".ps1"]
+    } else {
+        &[""]
+    };
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            let found = |end: &&str| dir.join(format!("{program}{end}")).is_file();
+            endings.iter().any(found)
+        })
+    })
+}
+
 pub(crate) fn detect(project: &Project, files: &BTreeSet<String>) -> Runtimes {
     let mut out = Runtimes::default();
     for path in files {
@@ -158,20 +231,16 @@ pub(crate) fn detect(project: &Project, files: &BTreeSet<String>) -> Runtimes {
         if let Some((_, manager, runtime, command)) = LOCKFILES.iter().find(|l| l.0 == name) {
             // Newer Yarn versions use another flag and always have this file.
             let command = match *manager {
-                "yarn" if beside(".yarnrc.yml") => "yarn install --immutable",
+                "yarn" if beside(".yarnrc.yml") => YARN_COMMAND,
                 _ => command,
             };
             install(manager, *runtime, command);
-        } else if name == "requirements.txt"
+        } else if name == PIP_FILE
             && !LOCKFILES
                 .iter()
                 .any(|l| l.2 == Runtime::Python && beside(l.0))
         {
-            install(
-                "pip",
-                Runtime::Python,
-                "python -m pip install -r requirements.txt",
-            );
+            install("pip", Runtime::Python, PIP_COMMAND);
         }
     }
     let used: BTreeSet<Runtime> = out

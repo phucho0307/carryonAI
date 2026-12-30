@@ -146,20 +146,23 @@ impl Filter {
     }
 }
 
-fn is_local_settings(path: &str) -> bool {
+pub(crate) fn is_local_settings(path: &str) -> bool {
     let path = path.to_lowercase();
     path == format!(".claude/{LOCAL_SETTINGS}")
         || path.ends_with(&format!("/.claude/{LOCAL_SETTINGS}"))
 }
 
-/// Login files by name anywhere, and everything in the real data folders, for
-/// the case that the project contains them, such as a home folder in Git.
-fn is_login(file: &ProjectFile, agent_roots: &[PathBuf]) -> bool {
-    let path = format!("/{}", file.path.to_lowercase());
+pub(crate) fn is_login_name(path: &str) -> bool {
+    let path = format!("/{}", path.to_lowercase());
     path.ends_with("/.credentials.json")
         || path.ends_with("/.codex/auth.json")
         || path.ends_with("/.claude.json")
-        || agent_roots.iter().any(|r| file.source.starts_with(r))
+}
+
+/// Login files by name anywhere, and everything in the real data folders, for
+/// the case that the project contains them, such as a home folder in Git.
+fn is_login(file: &ProjectFile, agent_roots: &[PathBuf]) -> bool {
+    is_login_name(&file.path) || agent_roots.iter().any(|r| file.source.starts_with(r))
 }
 
 pub(crate) struct Request<'a> {

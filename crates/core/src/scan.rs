@@ -133,6 +133,22 @@ pub(crate) fn scan_project(
                 ),
             ));
         }
+        let exposed: Vec<String> = state
+            .untracked
+            .iter()
+            .filter(|p| is_env_name(p))
+            .cloned()
+            .collect();
+        if !exposed.is_empty() {
+            warnings.push(Warning::new(
+                WarningCode::EnvNotIgnored,
+                format!(
+                    "Git does not ignore these env files, so they could be committed by mistake: \
+                     {}. Add them to .gitignore.",
+                    list(&exposed)
+                ),
+            ));
+        }
         estimated_size += state.commits_size;
         known.extend(state.untracked.iter().cloned());
     } else {

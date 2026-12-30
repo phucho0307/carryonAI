@@ -10,10 +10,13 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use carryon_core::agent::AgentRoots;
+use carryon_core::bundle::Bundle as OpenBundle;
 use carryon_core::pack::{self, Limits, PackOptions};
 use carryon_core::passphrase::Passphrase;
 use carryon_core::paths::encode_project_path;
 use carryon_core::scan::{ScanOptions, ScanReport, scan};
+use carryon_core::state::StateDir;
+use carryon_core::unpack::{self, UnpackOptions, UnpackPlan};
 use carryon_core::warning::{Warning, WarningCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -154,6 +157,50 @@ impl Lab {
         scan(&ScanOptions::new(path, self.roots())).unwrap()
     }
 
+    /// Clones the project of another computer at the commit it has pushed.
+    pub fn clone_of(&self, other: &Self) -> PathBuf {
+        let target = self.base.join("renamed project");
+        let source = other.project.to_str().unwrap();
+        let options = ["clone", "-q", "--no-local", "-c", "core.autocrlf=false"];
+        let places = [source, target.to_str().unwrap()];
+        self.git_in(&self.base, &[&options[..], &places].concat());
+        target
+    }
+
+    /// Copies the bundle of another computer here.
+    pub fn receive(&self, other: &Self) {
+        fs::copy(other.bundle(), self.bundle()).unwrap();
+    }
+
+    pub fn plan(&self, target: &Path) -> carryon_core::Result<UnpackPlan> {
+        self.plan_with(&self.unpack_options(target))
+    }
+
+    pub fn plan_with(&self, options: &UnpackOptions) -> carryon_core::Result<UnpackPlan> {
+        unpack::plan(&self.open().unwrap(), options)
+    }
+
+    pub fn state(&self) -> PathBuf {
+        self.base.join("state")
+    }
+
+    pub fn unpack_options(&self, target: &Path) -> UnpackOptions {
+        UnpackOptions::new(target, self.roots(), StateDir::new(self.state()))
+    }
+
+    pub fn open(&self) -> carryon_core::Result<OpenBundle> {
+        self.open_with(PASSPHRASE)
+    }
+
+    pub fn open_with(&self, passphrase: &str) -> carryon_core::Result<OpenBundle> {
+        let passphrase = Passphrase::from_user(passphrase.into()).unwrap();
+        OpenBundle::open(&self.bundle(), passphrase, Limits::default())
+    }
+
+    pub fn bundle(&self) -> PathBuf {
+        self.base.join("out.carryon")
+    }
+
     pub fn pack_options(&self) -> PackOptions {
         PackOptions {
             scan: ScanOptions::new(&self.project, self.roots()),
@@ -167,7 +214,7 @@ impl Lab {
     }
 
     pub fn pack_with(&self, options: &PackOptions) -> Bundle {
-        let output = self.base.join("out.carryon");
+        let output = self.bundle();
         let passphrase = Passphrase::from_user(PASSPHRASE.into()).unwrap();
         let plan = pack::plan(options).unwrap();
         plan.write(&output, &passphrase, true).unwrap();
@@ -269,6 +316,104 @@ pub fn codex_lines(id: &str, cwd: &Path) -> Vec<Value> {
 
 pub fn codes(warnings: &[Warning]) -> Vec<WarningCode> {
     warnings.iter().map(|w| w.code).collect()
+}
+
+/// Makes bundles by hand, also ones that the tool would never make.
+pub struct Forge {
+    pub manifest: Value,
+    /// Contents by name, in order, without the manifest.
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+impl Forge {
+    /// Starts from a real bundle.
+    pub fn from(bundle: &Bundle) -> Self {
+        let files = bundle.names[1..].iter();
+        Self {
+            manifest: bundle.manifest.clone(),
+            files: files
+                .map(|n| (n.clone(), bundle.files[n].clone()))
+                .collect(),
+        }
+    }
+
+    /// Adds a file to the contents and the manifest.
+    pub fn add(&mut self, name: &str, kind: &str, data: &[u8]) {
+        let hash: String = sha2_hex(data);
+        let entry = json!({"path": name, "kind": kind, "size": data.len(), "sha256": hash});
+        self.manifest["entries"].as_array_mut().unwrap().push(entry);
+        self.files.push((name.into(), data.into()));
+    }
+
+    /// Corrects sizes and hashes after the contents were changed.
+    pub fn update_hashes(&mut self) {
+        for (entry, (name, data)) in self.manifest["entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(&self.files)
+        {
+            entry["path"] = json!(name);
+            entry["size"] = json!(data.len());
+            entry["sha256"] = json!(sha2_hex(data));
+        }
+    }
+
+    pub fn tar(&self) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let manifest = serde_json::to_vec(&self.manifest).unwrap();
+        append(
+            &mut tar,
+            "manifest.json",
+            &manifest,
+            tar::EntryType::Regular,
+        );
+        for (name, data) in &self.files {
+            append(&mut tar, name, data, tar::EntryType::Regular);
+        }
+        tar.into_inner().unwrap()
+    }
+
+    pub fn save(&self, path: &Path) {
+        encrypt(path, &zstd::encode_all(&self.tar()[..], 0).unwrap());
+    }
+}
+
+pub fn sha2_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(data);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes a name into the header without any checks.
+pub fn append(tar: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8], kind: tar::EntryType) {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o600);
+    if name.len() > 100 {
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_size(name.len() as u64 + 1);
+        header.set_cksum();
+        tar.append(&header, [name.as_bytes(), b"\0"].concat().as_slice())
+            .unwrap();
+        header.set_size(data.len() as u64);
+    }
+    header.set_entry_type(kind);
+    let bytes = name.as_bytes();
+    let length = bytes.len().min(100);
+    header.as_old_mut().name[..length].copy_from_slice(&bytes[..length]);
+    header.set_cksum();
+    tar.append(&header, data).unwrap();
+}
+
+/// Encrypts with little work, to keep tests fast.
+pub fn encrypt(path: &Path, data: &[u8]) {
+    let mut recipient = age::scrypt::Recipient::new(PASSPHRASE.to_owned().into());
+    recipient.set_work_factor(4);
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(&recipient as _)).unwrap();
+    let mut out = encryptor.wrap_output(File::create(path).unwrap()).unwrap();
+    std::io::Write::write_all(&mut out, data).unwrap();
+    out.finish().unwrap();
 }
 
 /// Every file below `dir` with its contents and change time.

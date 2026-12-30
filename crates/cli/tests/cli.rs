@@ -21,6 +21,7 @@ fn carryon_with_input(lab: &Lab, args: &[&str], input: &str) -> Output {
         .env("USERPROFILE", &lab.base)
         .env("CLAUDE_CONFIG_DIR", lab.claude())
         .env("CODEX_HOME", lab.codex())
+        .env("CARRYON_STATE_DIR", lab.state())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -132,4 +133,41 @@ fn pack_refuses_unsafe_use() {
         assert!(text(&out).contains(expected), "{args:?}: {}", text(&out));
     }
     assert!(!lab.path("My app é.carryon").exists());
+}
+
+#[test]
+fn unpack_dry_run_shows_the_plan_without_secrets() {
+    let one = full_lab();
+    one.write("new.txt", "new");
+    one.pack();
+    let two = Lab::new();
+    two.receive(&one);
+    let args = [
+        "unpack",
+        "../out.carryon",
+        "--to",
+        "../new",
+        "--dry-run",
+        "--passphrase-stdin",
+    ];
+    let out = carryon_with_input(&two, &args, PASSPHRASE);
+    let shown = text(&out);
+    assert!(out.status.success(), "{shown}");
+    assert_no_secrets(&shown);
+    assert!(!shown.contains(PASSPHRASE));
+    for expected in [
+        A,
+        B,
+        ".env",
+        "new.txt",
+        "clone https://github.com/a/b.git",
+        "Nothing was",
+    ] {
+        assert!(shown.contains(expected), "{expected} missing in:\n{shown}");
+    }
+    assert!(!two.base.join("new").exists());
+
+    let out = carryon_with_input(&two, &args, "a wrong passphrase");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("passphrase is wrong"));
 }

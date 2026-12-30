@@ -18,12 +18,49 @@ use super::{
 };
 use crate::fsutil::{changed_recently, walk};
 use crate::jsonl::{for_each_line, is_json};
-use crate::paths::{encode_project_path, may_be_inside};
+use crate::manifest::SessionInfo;
+use crate::paths::{PathStyle, encode_project_path, may_be_inside};
 use crate::project::Project;
+use crate::rewrite::Fields;
+use crate::rewrite::Step::{self, Key};
 use crate::warning::{WarningCode, count, list};
 use crate::{Error, Result};
 
 const SESSION_FOLDERS: &[&str] = &["subagents", "tool-results"];
+
+/// Places in a bundle.
+const SESSIONS: &str = "agents/claude-code/sessions/";
+const SIDECHAINS: &str = "agents/claude-code/sidechains/";
+pub(super) const MEMORY: &str = "agents/claude-code/memory/";
+
+/// Checked with Claude Code 2.1.358.
+const FIELDS: Fields = Fields {
+    paths: &[
+        &[Key("cwd")],
+        &[Key("attachment"), Key("snapshot"), Key("workingDirectory")],
+        &[CONTEXT[0], CONTEXT[1], Key("live_cwd")],
+        &[CONTEXT[0], CONTEXT[1], Key("git_state"), Key("cwd")],
+        &[CONTEXT[0], CONTEXT[1], Key("git_state"), Key("root")],
+    ],
+    ids: &[&[Key("sessionId")]],
+};
+const CONTEXT: [Step; 2] = [Key("serverClassifierContext"), Key("context")];
+
+pub(super) fn valid_entries(session: &SessionInfo) -> bool {
+    let id = &session.id;
+    let Some((main, others)) = session.entries.split_first() else {
+        return false;
+    };
+    let valid = |path: &String| {
+        if let Some(path) = path.strip_prefix(&format!("{SESSIONS}{id}/")) {
+            let folder = path.split_once('/').map(|(folder, _)| folder);
+            return folder.is_some_and(|f| SESSION_FOLDERS.contains(&f));
+        }
+        path.strip_prefix(&format!("{SIDECHAINS}{id}/"))
+            .is_some_and(|p| !p.contains('/') && p.starts_with("agent-") && p.ends_with(".jsonl"))
+    };
+    *main == format!("{SESSIONS}{id}.jsonl") && others.iter().all(valid)
+}
 
 pub struct ClaudeCodeAdapter {
     root: PathBuf,
@@ -98,6 +135,39 @@ struct Skipped {
 }
 
 impl AgentAdapter for ClaudeCodeAdapter {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn fields(&self) -> Fields {
+        FIELDS
+    }
+
+    fn destination(
+        &self,
+        project: &str,
+        session: &SessionInfo,
+        entry: &str,
+        id: &str,
+    ) -> Option<String> {
+        let folder = PathStyle::host().join(project, &session.folder);
+        let folder = format!("projects/{}", encode_project_path(&folder));
+        if let Some(rest) = entry.strip_prefix(SESSIONS) {
+            let rest = rest.strip_prefix(session.id.as_str())?;
+            return Some(format!("{folder}/{id}{rest}"));
+        }
+        // These are not in a folder of their chat, so a copy of the chat cannot
+        // have its own.
+        let name = entry.strip_prefix(SIDECHAINS)?.rsplit('/').next()?;
+        (id == session.id).then(|| format!("{folder}/{name}"))
+    }
+
+    fn memory_destination(&self, project: &str, entry: &str) -> Option<String> {
+        let name = entry.strip_prefix(MEMORY)?;
+        let folder = encode_project_path(project);
+        Some(format!("projects/{folder}/memory/{name}"))
+    }
+
     fn kind(&self) -> AgentKind {
         AgentKind::ClaudeCode
     }
@@ -212,7 +282,7 @@ fn read_folder(
         }
         let id = id.to_string();
         let mut files = vec![AgentFile {
-            path: format!("agents/claude-code/sessions/{id}.jsonl"),
+            path: format!("{SESSIONS}{id}.jsonl"),
             size: metadata.len(),
             source: path,
             compressed: false,
@@ -229,7 +299,7 @@ fn read_folder(
                 }
                 running |= changed_recently(modified(&file.metadata));
                 files.push(AgentFile {
-                    path: format!("agents/claude-code/sessions/{id}/{}", file.relative),
+                    path: format!("{SESSIONS}{id}/{}", file.relative),
                     size: file.metadata.len(),
                     source: file.path,
                     compressed: false,
@@ -260,7 +330,7 @@ fn read_folder(
             session.size += size;
             session.extra_files += 1;
             session.files.push(AgentFile {
-                path: format!("agents/claude-code/sidechains/{}/{stem}.jsonl", session.id),
+                path: format!("{SIDECHAINS}{}/{stem}.jsonl", session.id),
                 size,
                 source: path,
                 compressed: false,
@@ -289,7 +359,7 @@ fn read_folder(
             .files
             .into_iter()
             .map(|f| AgentFile {
-                path: format!("agents/claude-code/memory/{}", f.relative),
+                path: format!("{MEMORY}{}", f.relative),
                 size: f.metadata.len(),
                 source: f.path,
                 compressed: false,

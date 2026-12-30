@@ -2,6 +2,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use carryon_core::Error;
 use carryon_core::passphrase::Passphrase;
 
 use crate::output::clean;
@@ -43,6 +44,25 @@ pub fn choose_passphrase(out: &mut impl Write) -> Result<(Passphrase, bool)> {
             return Ok((passphrase, false));
         }
         writeln!(out, "They are not the same. Try again.")?;
+    }
+}
+
+/// Asks for the passphrase of an existing file, up to three times.
+pub fn open_with_passphrase<T>(
+    out: &mut impl Write,
+    open: impl Fn(Passphrase) -> carryon_core::Result<T>,
+) -> Result<T> {
+    let mut left = 3;
+    loop {
+        left -= 1;
+        let result = Passphrase::from_user(ask("Passphrase: ")?).and_then(&open);
+        match result {
+            Err(Error::WrongPassphrase | Error::PassphraseTooShort(_)) if left > 0 => {
+                writeln!(out, "That is not the passphrase of this file. Try again.")?;
+            }
+            Err(Error::PassphraseTooShort(_)) => return Err(Error::WrongPassphrase.into()),
+            result => return Ok(result?),
+        }
     }
 }
 

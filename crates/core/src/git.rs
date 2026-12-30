@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::manifest::{GitRef, MAX_NEWEST};
 use crate::project::canonical;
 use crate::remote;
 use crate::warning::{Warning, WarningCode, count, list};
@@ -73,9 +74,7 @@ pub struct Git {
 impl Git {
     /// Finds the repository that contains `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
-        let here = Self {
-            root: dir.to_path_buf(),
-        };
+        let here = Self::at(dir);
         let found = here.output(
             "find the repository",
             &["rev-parse", "--is-bare-repository"],
@@ -91,9 +90,13 @@ impl Git {
             Err(e) => return Err(e),
         }
         let top = here.text("find the repository", &["rev-parse", "--show-toplevel"])?;
-        Ok(Self {
-            root: canonical(Path::new(&top))?,
-        })
+        Ok(Self::at(&canonical(Path::new(&top))?))
+    }
+
+    pub(crate) fn at(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -127,7 +130,14 @@ impl Git {
             // No network: a partial clone could otherwise download objects.
             .env("GIT_ALLOW_PROTOCOL", "none")
             .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
             .args(["--no-pager", "-c", "core.fsmonitor=false"])
+            // A repository must not be able to run its own scripts.
+            .args(["-c", "core.hooksPath=/dev/null"])
+            // Refuse names that other systems would treat as `.git`.
+            .args(["-c", "core.protectHFS=true", "-c", "core.protectNTFS=true"])
+            .args(["-c", "submodule.recurse=false"])
+            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
             .args(["-c", "core.quotePath=false"])
             .args(args)
             .stdin(Stdio::null());
@@ -135,14 +145,14 @@ impl Git {
     }
 
     /// Runs Git and returns whether it succeeded, with both outputs.
-    fn run(&self, args: &[&str]) -> Result<std::process::Output> {
+    pub(crate) fn run(&self, args: &[&str]) -> Result<std::process::Output> {
         self.command(args).output().map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => Error::GitNotInstalled,
             _ => Error::io("run git in", &self.root)(e),
         })
     }
 
-    fn output(&self, action: &'static str, args: &[&str]) -> Result<Vec<u8>> {
+    pub(crate) fn output(&self, action: &'static str, args: &[&str]) -> Result<Vec<u8>> {
         let out = self.run(args)?;
         if out.status.success() {
             return Ok(out.stdout);
@@ -153,14 +163,14 @@ impl Git {
         })
     }
 
-    fn text(&self, action: &'static str, args: &[&str]) -> Result<String> {
+    pub(crate) fn text(&self, action: &'static str, args: &[&str]) -> Result<String> {
         let out =
             String::from_utf8(self.output(action, args)?).map_err(|_| Error::GitOutput(action))?;
         Ok(out.trim_end_matches(['\n', '\r']).to_owned())
     }
 
     /// Like `text`, but a failure means that the value does not exist.
-    fn optional(&self, args: &[&str]) -> Result<Option<String>> {
+    pub(crate) fn optional(&self, args: &[&str]) -> Result<Option<String>> {
         let out = self.run(args)?;
         let text = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
         Ok((out.status.success() && !text.is_empty()).then_some(text))
@@ -249,23 +259,61 @@ impl Git {
             return Err(Error::ShallowRepository);
         }
         let requires = requires.iter().map(|l| l[1..].to_owned()).collect();
+        let count = format!("--max-count={MAX_NEWEST}");
+        let mut newest = vec!["rev-list", &count, "HEAD"];
+        newest.extend(known.iter().flat_map(|known| ["--not", known]));
+        let newest = self.text(action, &newest)?;
         let args = [&["bundle", "create", "--quiet", "-"][..], &range[..]].concat();
         Ok(Some(CommitBundle {
             file: self.to_file(action, &args)?,
             requires,
+            newest: newest.lines().map(str::to_owned).collect(),
+            refs: if full { self.refs()? } else { Vec::new() },
         }))
     }
 
-    fn number(&self, action: &'static str, args: &[&str]) -> Result<u64> {
+    pub(crate) fn number(&self, action: &'static str, args: &[&str]) -> Result<u64> {
         self.text(action, args)?
             .parse()
             .map_err(|_| Error::GitOutput(action))
+    }
+
+    /// Every branch and tag.
+    pub(crate) fn refs(&self) -> Result<Vec<GitRef>> {
+        let action = "list branches";
+        let format = "--format=%(objectname) %(refname)";
+        let out = self.text(action, &["for-each-ref", format, "refs/heads", "refs/tags"])?;
+        let refs = out.lines().map(|line| {
+            let (id, name) = line.split_once(' ').ok_or(Error::GitOutput(action))?;
+            Ok(GitRef {
+                name: name.to_owned(),
+                id: id.to_owned(),
+            })
+        });
+        refs.collect()
+    }
+
+    pub(crate) fn has_commit(&self, id: &str) -> Result<bool> {
+        let found = self.run(&["cat-file", "-e", &format!("{id}^{{commit}}")])?;
+        Ok(found.status.success())
+    }
+
+    /// Both commits must exist.
+    pub(crate) fn is_ancestor(&self, older: &str, newer: &str) -> Result<bool> {
+        let found = self.run(&["merge-base", "--is-ancestor", older, newer])?;
+        Ok(found.status.success())
     }
 
     /// Every path that Git tracks.
     pub(crate) fn tracked(&self) -> Result<BTreeSet<String>> {
         let out = self.output("list tracked files", &["ls-files", "-z"])?;
         Ok(fields(&out).collect())
+    }
+
+    /// The first commits of the history, which identify the repository.
+    pub(crate) fn roots(&self) -> Result<Vec<String>> {
+        let roots = self.optional(&["rev-list", "--max-parents=0", "HEAD"])?;
+        Ok(roots.map_or_else(Vec::new, |r| r.lines().map(str::to_owned).collect()))
     }
 
     /// Other checkouts of the same repository that lie inside this one.
@@ -586,6 +634,8 @@ pub(crate) struct CommitBundle {
     pub file: File,
     /// Commits the target must already have, from the remote.
     pub requires: Vec<String>,
+    pub newest: Vec<String>,
+    pub refs: Vec<GitRef>,
 }
 
 #[derive(Default)]

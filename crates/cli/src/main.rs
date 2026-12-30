@@ -5,11 +5,14 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use carryon_core::agent::AgentRoots;
+use carryon_core::bundle::Bundle;
 use carryon_core::pack::{self, Limits, PackOptions};
 use carryon_core::passphrase::Passphrase;
 use carryon_core::scan::{ScanOptions, scan};
+use carryon_core::state::StateDir;
+use carryon_core::unpack::{self, UnpackOptions};
 use carryon_core::{APP_NAME, Error};
 use clap::{Args, Parser, Subcommand};
 
@@ -34,6 +37,41 @@ enum Command {
     },
     /// Write the project, its chats, and its env files into one encrypted file.
     Pack(PackArguments),
+    /// Bring the contents of a file into a project folder on this computer.
+    Unpack(UnpackArguments),
+}
+
+#[derive(Args)]
+struct UnpackArguments {
+    /// File made by the other computer.
+    file: PathBuf,
+    /// Project folder. It can be new, or an existing copy of the same project.
+    #[arg(long, value_name = "PATH")]
+    to: PathBuf,
+    /// Only show what would change.
+    #[arg(long)]
+    dry_run: bool,
+    /// Bring only chats and env files, and leave the code alone.
+    #[arg(long)]
+    no_code: bool,
+    /// Replace env files and other files that differ here, after a backup.
+    #[arg(long)]
+    replace: bool,
+    /// Also bring .claude/settings.local.json, which can run commands.
+    #[arg(long)]
+    local_settings: bool,
+    /// Do not ask for confirmation.
+    #[arg(short, long)]
+    yes: bool,
+    /// Read the passphrase from the first line of standard input.
+    #[arg(long)]
+    passphrase_stdin: bool,
+    /// Most files to accept.
+    #[arg(long, value_name = "N", default_value_t = Limits::default().entries)]
+    max_files: usize,
+    /// Most data to accept, in GiB.
+    #[arg(long, value_name = "GIB", default_value_t = Limits::default().size >> 30)]
+    max_size: u64,
 }
 
 #[derive(Args)]
@@ -104,8 +142,44 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Pack(arguments) => pack(&mut out, arguments)?,
+        Command::Unpack(arguments) => unpack(&mut out, arguments)?,
     }
     Ok(())
+}
+
+fn limits(files: usize, gib: u64) -> Limits {
+    Limits {
+        entries: files,
+        size: gib.saturating_mul(1 << 30),
+    }
+}
+
+fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<()> {
+    if arguments.passphrase_stdin && !arguments.yes && !arguments.dry_run {
+        bail!("--passphrase-stdin needs --yes or --dry-run, because it leaves no way to answer");
+    }
+    let limits = limits(arguments.max_files, arguments.max_size);
+    let open = |passphrase| Bundle::open(&arguments.file, passphrase, limits);
+    let bundle = if arguments.passphrase_stdin {
+        open(prompt::passphrase_from_stdin()?)?
+    } else {
+        prompt::open_with_passphrase(out, open)?
+    };
+    let mut options = UnpackOptions::new(
+        &arguments.to,
+        AgentRoots::from_env()?,
+        StateDir::from_env()?,
+    );
+    options.code = !arguments.no_code;
+    options.replace = arguments.replace;
+    options.local_settings = arguments.local_settings;
+    let plan = unpack::plan(&bundle, &options)?;
+    output::unpack_plan(out, bundle.manifest(), &plan)?;
+    if arguments.dry_run {
+        writeln!(out, "\nNothing was changed.")?;
+        return Ok(());
+    }
+    bail!("only --dry-run works so far")
 }
 
 fn pack(out: &mut impl Write, arguments: PackArguments) -> Result<()> {
@@ -118,10 +192,7 @@ fn pack(out: &mut impl Write, arguments: PackArguments) -> Result<()> {
             include: arguments.include,
         },
         full_history: arguments.full_history,
-        limits: Limits {
-            entries: arguments.max_files,
-            size: arguments.max_size.saturating_mul(1 << 30),
-        },
+        limits: limits(arguments.max_files, arguments.max_size),
     })?;
     let path = plan
         .output_path(arguments.output.as_deref(), arguments.force)

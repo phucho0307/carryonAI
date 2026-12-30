@@ -64,3 +64,29 @@ pub(crate) fn changed_recently(modified: SystemTime) -> bool {
         Err(_) => true,
     }
 }
+
+/// Finds out what is at a place below `base`, which must be a real folder.
+/// Fails when a link or a file is where a folder should be.
+pub(crate) fn look(base: &Path, relative: &str) -> Result<Option<Metadata>> {
+    let mut path = base.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io("read", path)(e)),
+        };
+        if metadata.is_symlink() {
+            return Err(Error::LinkInTheWay(path));
+        }
+        let last = parts.peek().is_none();
+        if last && metadata.is_file() {
+            return Ok(Some(metadata));
+        }
+        if last || !metadata.is_dir() {
+            return Err(Error::InTheWay(path));
+        }
+    }
+    Ok(None)
+}

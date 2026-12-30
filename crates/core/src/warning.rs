@@ -28,6 +28,10 @@ pub enum WarningCode {
     LoginSkipped,
     LocalSettingsSkipped,
     PatternMatchedNothing,
+    EnvNotIgnored,
+    CanRunCommands,
+    KeptYours,
+    BranchKept,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

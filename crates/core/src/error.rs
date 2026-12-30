@@ -1,6 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::APP_NAME;
 use crate::git::GitOperation;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -61,6 +62,57 @@ pub enum Error {
     PassphraseTooShort(usize),
     #[error("this computer could not provide secure random numbers")]
     NoRandomness,
+    #[error("{} is not a {APP_NAME} file", .0.display())]
+    NotABundle(PathBuf),
+    #[error("the passphrase is wrong")]
+    WrongPassphrase,
+    #[error("the file is damaged or incomplete. Copy it again")]
+    DamagedBundle(#[source] io::Error),
+    #[error("the file was refused because it is not safe: {0}")]
+    UnsafeBundle(String),
+    #[error(
+        "the file was made by a newer version of {APP_NAME} (format {found}, but this version \
+         reads up to {supported}). Update {APP_NAME} first"
+    )]
+    NewerFormat { found: u32, supported: u32 },
+    #[error("{} is a folder with other files in it. Choose a new folder", .0.display())]
+    TargetNotARepository(PathBuf),
+    #[error("{} is inside the repository {}. Use that folder", target.display(), root.display())]
+    TargetInsideRepository { target: PathBuf, root: PathBuf },
+    #[error("{} does not exist, and without the code there is nothing to create", .0.display())]
+    TargetMissing(PathBuf),
+    #[error(
+        "the target has changes of its own: {0}. Commit them or run 'git stash -u' there first, \
+         or use --no-code to bring only chats and env files"
+    )]
+    TargetNotClean(String),
+    #[error("the target uses a sparse checkout, which is not supported")]
+    TargetSparse,
+    #[error("the target is a different repository")]
+    DifferentRepository,
+    #[error(
+        "the target does not have the commits that these changes build on. Run 'git fetch' there first"
+    )]
+    TargetNeedsFetch,
+    #[error(
+        "the target's branch '{0}' has commits that the other computer did not have. Merge them \
+         yourself, or use --no-code to bring only chats and env files"
+    )]
+    TargetHasOtherCommits(String),
+    #[error("the target has a branch whose name is too close to '{0}'. Rename one of them")]
+    BranchNameTaken(String),
+    #[error("the branch '{0}' is in use in another worktree of the target")]
+    BranchInUse(String),
+    #[error("the target is on a commit without a branch. Create a branch for it first")]
+    HeadWouldBeLost,
+    #[error(
+        "these files are already there and different: {0}. Move them away, or add --replace to back them up and replace them"
+    )]
+    FilesInTheWay(String),
+    #[error("{} is a link. Nothing is ever written through links", .0.display())]
+    LinkInTheWay(PathBuf),
+    #[error("{} is in the way", .0.display())]
+    InTheWay(PathBuf),
     #[error("could not write the bundle")]
     WriteBundle(#[source] io::Error),
 }

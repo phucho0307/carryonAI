@@ -6,6 +6,7 @@
 //! files, so they are never read or written. Checked with Codex 0.180.0.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -19,10 +20,66 @@ use super::{
 use crate::Result;
 use crate::fsutil::{changed_recently, walk};
 use crate::jsonl::{for_each_line, is_json};
+use crate::manifest::SessionInfo;
 use crate::project::Project;
+use crate::rewrite::Fields;
+use crate::rewrite::Step::{Each, Key};
 use crate::warning::{WarningCode, count};
 
 const FOLDERS: &[&str] = &["sessions", "archived_sessions"];
+const PLACE: &str = "agents/codex/";
+
+/// Checked with Codex 0.180.0.
+const FIELDS: Fields = Fields {
+    paths: &[
+        &[Key("payload"), Key("cwd")],
+        &[Key("payload"), Key("runtime_workspace_roots"), Each],
+        &[Key("payload"), Key("thread_settings"), Key("cwd")],
+        &[
+            Key("payload"),
+            Key("thread_settings"),
+            Key("runtime_workspace_roots"),
+            Each,
+        ],
+        &[
+            Key("payload"),
+            Key("state"),
+            Key("environments"),
+            Key("environments"),
+            Each,
+            Key("cwd"),
+        ],
+    ],
+    ids: &[
+        &[Key("payload"), Key("id")],
+        &[Key("payload"), Key("session_id")],
+        &[Key("payload"), Key("thread_id")],
+    ],
+};
+
+/// `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`, or the same name directly
+/// in `archived_sessions`.
+fn valid_place(relative: &str, id: &str) -> bool {
+    let parts: Vec<&str> = relative.split('/').collect();
+    let (folder_ok, name) = match parts[..] {
+        ["archived_sessions", name] => (true, name),
+        ["sessions", year, month, day, name] => {
+            let number = |t: &str, n| t.len() == n && t.bytes().all(|b| b.is_ascii_digit());
+            (number(year, 4) && number(month, 2) && number(day, 2), name)
+        }
+        _ => return false,
+    };
+    folder_ok && name.starts_with("rollout-") && name.ends_with(&format!("-{id}.jsonl"))
+}
+
+pub(super) fn valid_entries(session: &SessionInfo) -> bool {
+    let [path] = &session.entries[..] else {
+        return false;
+    };
+    path.strip_prefix(PLACE)
+        .is_some_and(|p| valid_place(p, &session.id))
+}
+
 /// The first line holds the full instructions, so it can be large.
 const MAX_FIRST_LINE: u64 = 64 * 1024 * 1024;
 
@@ -126,6 +183,48 @@ fn read_activity(path: &Path, compressed: bool) -> io::Result<(Activity, u64)> {
 }
 
 impl AgentAdapter for CodexAdapter {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn fields(&self) -> Fields {
+        FIELDS
+    }
+
+    fn destination(
+        &self,
+        _project: &str,
+        session: &SessionInfo,
+        entry: &str,
+        id: &str,
+    ) -> Option<String> {
+        let place = entry.strip_prefix(PLACE)?;
+        let start = place.strip_suffix(&format!("{}.jsonl", session.id))?;
+        Some(format!("{start}{id}.jsonl"))
+    }
+
+    fn stored(&self) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for top in FOLDERS {
+            let dir = self.root.join(top);
+            if !dir.is_dir() {
+                continue;
+            }
+            for file in walk(&dir, |_, _| true)?.files {
+                let stem = file.relative.trim_end_matches(".zst");
+                let id = stem.strip_suffix(".jsonl").and_then(|s| {
+                    let start = s.len().checked_sub(36)?;
+                    s.get(start..)?.parse::<Uuid>().ok()
+                });
+                if let Some(id) = id {
+                    let place = format!("{top}/{}", file.relative);
+                    out.entry(id.to_string()).or_insert(place);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn kind(&self) -> AgentKind {
         AgentKind::Codex
     }
@@ -157,6 +256,11 @@ impl AgentAdapter for CodexAdapter {
                     continue;
                 }
                 let id = meta.id.to_string();
+                let relative = format!("{top}/{}", file.relative.trim_end_matches(".zst"));
+                if !valid_place(&relative, &id) {
+                    unreadable += 1;
+                    continue;
+                }
                 if out.sessions.iter().any(|s| s.id == id) {
                     continue;
                 }
@@ -164,7 +268,6 @@ impl AgentAdapter for CodexAdapter {
                     unreadable += 1;
                     continue;
                 };
-                let relative = file.relative.trim_end_matches(".zst");
                 out.sessions.push(Session {
                     id,
                     folder,
@@ -176,7 +279,7 @@ impl AgentAdapter for CodexAdapter {
                     extra_files: 0,
                     may_be_running: changed_recently(modified(&file.metadata)),
                     files: vec![AgentFile {
-                        path: format!("agents/codex/{top}/{relative}"),
+                        path: format!("{PLACE}{relative}"),
                         size,
                         source: file.path,
                         compressed,

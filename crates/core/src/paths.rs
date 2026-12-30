@@ -26,7 +26,7 @@ impl PathStyle {
             .collect()
     }
 
-    fn is_absolute(self, path: &str) -> bool {
+    pub(crate) fn is_absolute(self, path: &str) -> bool {
         match self {
             Self::Unix => path.starts_with('/'),
             Self::Windows => {
@@ -38,6 +38,22 @@ impl PathStyle {
                         && matches!(b[2], b'\\' | b'/'))
             }
         }
+    }
+
+    /// Adds a relative path with `/` separators to a folder.
+    pub(crate) fn join(self, root: &str, relative: &str) -> String {
+        let separator = match self {
+            Self::Unix => '/',
+            Self::Windows => '\\',
+        };
+        let mut out = root.to_owned();
+        for part in relative.split('/').filter(|p| !p.is_empty()) {
+            if !out.ends_with(separator) {
+                out.push(separator);
+            }
+            out.push_str(part);
+        }
+        out
     }
 
     fn same_component(self, a: &str, b: &str) -> bool {

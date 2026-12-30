@@ -27,6 +27,27 @@ decided afterwards. Where they differ, this file wins.
 - Links are never packed.
 - `scan` works without a Git repository. `pack` does not.
 
+## Unpacking
+
+- **Nothing from the bundle is written to disk before you agree**, not even to a temporary
+  folder. So the plan only uses the list of contents and the target itself. Whether the
+  changes really apply is tried in a private folder right after you agree, still before the
+  target is touched.
+- The passphrase only proves who made the file, not that it is harmless. Every part of it is
+  checked, and the checks when packing and unpacking are the same code.
+- Install commands are shown only when they are on a short list of known ones. A bundle cannot
+  suggest its own.
+- Only known path fields in chats are changed. Text inside messages keeps the old paths.
+- An existing target must be the same repository, without changes of its own. Its branch may
+  only move forward. If it has other commits, unpacking stops, and `--no-code` brings the rest.
+- Env files, memory, and other files that differ on the target stay as they are. `--replace`
+  backs them up and replaces them.
+- A chat that went on differently on both computers is added as a copy with a new id. The id
+  depends on the contents, so unpacking twice does not add it twice.
+- `.claude/settings.local.json` needs `--local-settings`. There is a warning for other files
+  that can make programs run commands, such as `.vscode/tasks.json`.
+- Nothing is read or written through links in the target.
+
 ## Limits and storage
 
 - At most 200,000 files and 10 GiB before compression, adjustable with flags.
@@ -47,7 +68,10 @@ Checked by running each tool, looking only at structure:
   Names over 200 characters are cut there and get `-` and a hash of the path.
 - Codex resumed a chat that was copied to an empty `CODEX_HOME` with its paths rewritten, on
   Linux, against a fake local model server. Its databases were not copied.
-- Claude Code resume has not been tried yet.
+- Claude Code also resumed a chat that was copied by hand to another folder with its paths
+  rewritten, on Linux, against a fake local model server.
+- Permission settings planted in a chat had no effect in `claude -p --resume` and
+  `codex exec resume`. The interactive screens were not checked.
 - `subagents`, `tool-results`, and `memory` come from the specification. This was a fresh
   machine without such files, and without any data from macOS or Windows.
 - Codex `.jsonl.zst` files were found by looking at the program, not at a real file.

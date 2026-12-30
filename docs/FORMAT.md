@@ -89,5 +89,6 @@ invisible characters that some systems ignore. A file may not also be the folder
 
 ## Limits
 
-At most 200,000 files and 10 GiB before compression, unless the user allows more. The manifest
+At most 200,000 files and 10 GiB before compression, unless the user allows more. The same limits
+apply to the files that come out of the Git history, which can be much larger. The manifest
 may have at most 128 MiB. A single line of a chat may have at most 256 MiB.

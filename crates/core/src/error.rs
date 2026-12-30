@@ -54,9 +54,9 @@ pub enum Error {
     OutputExists(PathBuf),
     #[error("the file name '{0}' does not work on every system")]
     InvalidEntryName(String),
-    #[error("there are {found} files to pack, but the limit is {limit}")]
+    #[error("there are {found} or more files, but the limit is {limit}")]
     TooManyEntries { found: usize, limit: usize },
-    #[error("there are {found} bytes to pack, but the limit is {limit}")]
+    #[error("there are {found} or more bytes, but the limit is {limit}")]
     TooLarge { found: u64, limit: u64 },
     #[error("a passphrase needs at least {0} characters")]
     PassphraseTooShort(usize),

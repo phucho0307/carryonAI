@@ -104,6 +104,17 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
         .map_err(Error::io("create the folder", path))
 }
 
+/// The same for one new folder. Fails if anything is already there.
+pub(crate) fn create_new_private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .recursive(false)
+        .create(path)
+        .map_err(Error::io("create the folder", path))
+}
+
 /// Creates a new file that only the current user can read. Fails if anything
 /// is already there.
 pub(crate) fn create_private_file(path: &Path) -> Result<File> {

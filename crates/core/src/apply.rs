@@ -9,11 +9,14 @@ use std::path::{Path, PathBuf};
 use crate::agent::AgentAdapter;
 use crate::bundle::Bundle;
 use crate::entry_path::collision_key;
-use crate::fsutil::{create_private_dir, create_private_file, look, remove_all};
+use crate::fsutil::{
+    create_new_private_dir, create_private_dir, create_private_file, look, remove_all,
+};
 use crate::git::Git;
 use crate::hash::hash_file;
 use crate::journal::{Backup, Contents, Journal, PROJECT, Step, WriteFile};
 use crate::manifest::{Commits, Entry, EntryKind, Manifest};
+use crate::pack::Limits;
 use crate::restore::{GitFiles, RepoChange, Trees};
 use crate::state::Locked;
 use crate::unpack::{
@@ -58,6 +61,7 @@ impl UnpackPlan {
         let locked = self.options.state.lock()?;
         let (id, dir) = locked.begin()?;
         let mut work = Work {
+            limits: bundle.limits(),
             plan: self,
             manifest: bundle.manifest(),
             journal: Journal::new(&id, &self.target),
@@ -73,6 +77,7 @@ impl UnpackPlan {
 }
 
 struct Work<'a> {
+    limits: Limits,
     plan: &'a UnpackPlan,
     manifest: &'a Manifest,
     journal: Journal,
@@ -104,9 +109,13 @@ impl Work<'_> {
                     rewritten = self.add_removed(&mut writes, &removed);
                     // Now for real. This only adds data that nothing uses yet.
                     let index = self.dir.join("load-index");
-                    let loaded = git
-                        .with_index(&index)
-                        .load(self.manifest, &self.git_files)?;
+                    let known = Some(change.old_commit.as_str());
+                    let loaded = git.with_index(&index).load(
+                        self.manifest,
+                        &self.git_files,
+                        self.limits,
+                        known,
+                    )?;
                     if loaded != trees {
                         return Err(Error::GitOutput("apply the packed changes"));
                     }
@@ -199,7 +208,8 @@ impl Work<'_> {
     /// before the target changes. Returns the files that Git will remove.
     fn try_update(&self, git: &Git, change: &RepoChange) -> Result<(Trees, Vec<String>)> {
         let trial = git.quarantined(&self.dir.join("git/objects"))?;
-        let trees = trial.load(self.manifest, &self.git_files)?;
+        let known = Some(change.old_commit.as_str());
+        let trees = trial.load(self.manifest, &self.git_files, self.limits, known)?;
         let short = self.manifest.git.branch.clone().unwrap_or_default();
         if let Some(before) = &change.branch_before
             && !trial.is_ancestor(before, &change.commit)?
@@ -276,7 +286,7 @@ impl Work<'_> {
                 step.run(&self.dir, &self.id)?;
             }
         }
-        create_private_dir(&staging)?;
+        create_new_private_dir(&staging)?;
 
         let info = &self.manifest.git;
         let project = staging.join(PROJECT);
@@ -302,7 +312,7 @@ impl Work<'_> {
             git
         };
         go_on(progress, Stage::Preparing)?;
-        let trees = git.load(self.manifest, &self.git_files)?;
+        let trees = git.load(self.manifest, &self.git_files, self.limits, None)?;
         let names = self.project_names();
         git.check_overlap(&trees.files, names.iter().map(String::as_str))?;
         git.fill(self.manifest, &trees)?;

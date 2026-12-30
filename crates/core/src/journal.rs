@@ -155,9 +155,12 @@ impl Journal {
         if !edited.is_empty() {
             return Err(Error::EditedSince(crate::warning::list(&edited)));
         }
-        // If this is interrupted, it has to be possible to run it again.
-        self.finished = false;
-        self.save(dir)?;
+        // If this is interrupted, it has to be possible to run it again. After
+        // a failure that is known already, and the disk may be full.
+        if self.finished {
+            self.finished = false;
+            self.save(dir)?;
+        }
         for step in self.steps.iter().rev() {
             step.revert(dir, &self.id)?;
         }

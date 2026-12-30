@@ -728,6 +728,94 @@ fn refuses_code_that_does_not_fit() {
     assert_eq!(mine.keys().count(), two.view(&[&target]).keys().count());
 }
 
+/// Replaces the last commit of a project by one with these contents.
+fn commit_tree(lab: &Lab, tree: &str) {
+    let commit = lab.git(&["commit-tree", tree, "-p", "HEAD", "-m", "x"]);
+    lab.git(&["update-ref", "HEAD", &commit]);
+    lab.git(&["read-tree", "HEAD~1"]);
+}
+
+#[test]
+fn refuses_small_bundles_that_become_huge() {
+    // 10 folders in 10 folders, and so on: ten billion files.
+    let one = Lab::with_repo();
+    one.pushed_remote();
+    let two = Lab::new();
+    let target = two.clone_of(&one);
+    let mut tree = one.git(&["rev-parse", "HEAD^{tree}"]);
+    let list = one.base.join("list");
+    for _ in 0..10 {
+        let lines: String = (0..10)
+            .map(|n| format!("040000 tree {tree}\td{n}\n"))
+            .collect();
+        write(&list, lines);
+        let input = fs::File::open(&list).unwrap();
+        let made = std::process::Command::new("git")
+            .args(["mktree"])
+            .current_dir(&one.project)
+            .stdin(input)
+            .output()
+            .unwrap();
+        tree = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+    }
+    // The packing side would never finish listing this, so it is put together
+    // by hand.
+    one.commit("small");
+    let mut forge = Forge::from(&one.pack());
+    commit_tree(&one, &tree);
+    let head = one.git(&["rev-parse", "HEAD"]);
+    let file = one.base.join("x.bundle");
+    let base = "refs/remotes/origin/main";
+    let args = [
+        "bundle",
+        "create",
+        "-q",
+        file.to_str().unwrap(),
+        "HEAD",
+        "main",
+        "--not",
+        base,
+    ];
+    one.git(&args);
+    let newest = one.git(&["rev-list", "HEAD", "--not", base]);
+    forge.manifest["git"]["head"] = json!(head);
+    forge.manifest["git"]["newest"] = json!(newest.lines().collect::<Vec<_>>());
+    forge.files[0].1 = fs::read(file).unwrap();
+    assert!(forge.files[0].1.len() < 10_000);
+    forge.update_hashes();
+    forge.save(&two.bundle());
+    let before = two.view(&[&target]);
+    let result = unpack(&two, &target);
+    assert!(
+        matches!(result, Err(Error::TooManyEntries { .. })),
+        "{result:?}"
+    );
+    assert_eq!(two.view(&[&target]), before);
+
+    // One large file that compresses well, as a commit and as a change.
+    for committed in [true, false] {
+        let one = Lab::with_repo();
+        one.write("large", vec![0; 3_000_000]);
+        one.git(&["add", "large"]);
+        if committed {
+            one.commit("large");
+        }
+        send(&one, &two);
+        let limits = carryon_core::pack::Limits {
+            entries: 100,
+            size: 1_000_000,
+        };
+        let passphrase = common::PASSPHRASE.to_owned();
+        let passphrase = carryon_core::passphrase::Passphrase::from_user(passphrase).unwrap();
+        let bundle = carryon_core::bundle::Bundle::open(&two.bundle(), passphrase, limits).unwrap();
+        let options = two.unpack_options(&two.base.join("new"));
+        let plan = carryon_core::unpack::plan(&bundle, &options).unwrap();
+        let result = plan.apply(&bundle, &mut |_| true);
+        assert!(matches!(result, Err(Error::TooLarge { .. })), "{result:?}");
+        assert_eq!(two.view(&[&target]), before);
+    }
+}
+
 #[test]
 fn keeps_three_private_backups() {
     let one = Lab::with_repo();

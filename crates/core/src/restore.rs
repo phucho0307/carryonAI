@@ -1,10 +1,11 @@
 //! The Git half of unpacking. Patches are only ever applied to an index, never
 //! directly to files, and Git itself then updates the files from the result.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,7 @@ use crate::entry_path::collision_key;
 use crate::fsutil::create_private_file;
 use crate::git::{Git, Remote, fields};
 use crate::manifest::{Commits, Entry, GIT_BUNDLE, GitRef, Manifest, STAGED_PATCH, UNSTAGED_PATCH};
+use crate::pack::Limits;
 use crate::{Error, Result};
 
 /// The two states that differ from HEAD, as Git tree ids.
@@ -67,6 +69,49 @@ fn text(path: &Path) -> Result<&str> {
         .ok_or_else(|| Error::NonUnicodePath(path.to_path_buf()))
 }
 
+/// Adds up the files in the output of `git ls-tree`.
+fn count(output: impl Read, known: &HashSet<&[u8]>, limits: Limits) -> Result<()> {
+    let action = "list files";
+    let mut output = BufReader::new(output);
+    let mut line = Vec::new();
+    let mut files = 0;
+    let mut bytes = 0u64;
+    loop {
+        line.clear();
+        let read = (&mut output).take(MAX_LINE).read_until(0, &mut line);
+        if read.map_err(|_| Error::GitOutput(action))? == 0 {
+            return Ok(());
+        }
+        if line.pop() != Some(0) {
+            return Err(Error::GitOutput(action));
+        }
+        if known.contains(line.as_slice()) {
+            continue;
+        }
+        // "<mode> <type> <id> <size>\t<path>", where a submodule has size "-".
+        let end = line.iter().position(|b| *b == b'\t').unwrap_or(line.len());
+        let size = String::from_utf8_lossy(&line[..end]);
+        let size = size.split_whitespace().nth(3).and_then(|s| s.parse().ok());
+        files += 1;
+        bytes = bytes.saturating_add(size.unwrap_or(0));
+        if files > limits.entries {
+            return Err(Error::TooManyEntries {
+                found: files,
+                limit: limits.entries,
+            });
+        }
+        if bytes > limits.size {
+            return Err(Error::TooLarge {
+                found: bytes,
+                limit: limits.size,
+            });
+        }
+    }
+}
+
+/// More than any system allows for a path.
+const MAX_LINE: u64 = 1 << 20;
+
 const REFLOG: &str = "carryon: unpack";
 
 impl Git {
@@ -118,7 +163,16 @@ impl Git {
     /// Adds the packed commits, without changing any branch, and works out the
     /// packed changes. Uses and overwrites the index of this handle, which
     /// must not be the real one of an existing project.
-    pub(crate) fn load(&self, manifest: &Manifest, files: &GitFiles) -> Result<Trees> {
+    ///
+    /// `known` is a version that is here already, and does not count towards
+    /// the limits. A small bundle can hold huge files and endless folders.
+    pub(crate) fn load(
+        &self,
+        manifest: &Manifest,
+        files: &GitFiles,
+        limits: Limits,
+        known: Option<&str>,
+    ) -> Result<Trees> {
         let info = &manifest.git;
         if let Some(commits) = &files.commits {
             let expected: BTreeSet<(&str, &str)> = match info.commits {
@@ -151,6 +205,10 @@ impl Git {
             return Err(Error::UnsafeBundle("its commits are missing".into()));
         }
 
+        if let Some(commit) = &info.head {
+            self.check_size(commit, known, limits)?;
+        }
+
         let action = "apply the packed changes";
         self.output(
             action,
@@ -164,10 +222,45 @@ impl Git {
             }
             self.text(action, &["write-tree"])
         };
-        Ok(Trees {
+        let trees = Trees {
             staged: apply(&files.staged)?,
             files: apply(&files.unstaged)?,
-        })
+        };
+        self.check_size(&trees.files, known, limits)?;
+        Ok(trees)
+    }
+
+    /// Counts the files that a version has and `known` does not. Reads the list
+    /// piece by piece and stops early, because it can be endless.
+    fn check_size(&self, tree: &str, known: Option<&str>, limits: Limits) -> Result<()> {
+        let action = "list files";
+        let args = ["ls-tree", "-r", "-l", "-z", "--full-tree"];
+        let known = match known {
+            Some(known) => self.output(action, &[&args[..], &[known]].concat())?,
+            None => Vec::new(),
+        };
+        let known: HashSet<&[u8]> = known.split(|b| *b == 0).collect();
+        let mut child = self
+            .command(&[&args[..], &[tree]].concat())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(Error::io("run git in", self.root()))?;
+        let output = child.stdout.take().ok_or(Error::GitOutput(action))?;
+        let result = count(output, &known, limits);
+        if result.is_err() {
+            // It would go on for a long time.
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        result?;
+        if !status
+            .map_err(Error::io("run git in", self.root()))?
+            .success()
+        {
+            return Err(Error::GitOutput(action));
+        }
+        Ok(())
     }
 
     /// Returns the names in the Git bundle with their ids.

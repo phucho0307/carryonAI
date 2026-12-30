@@ -29,6 +29,7 @@ pub struct Bundle {
     passphrase: Passphrase,
     manifest: Manifest,
     manifest_hash: String,
+    limits: Limits,
 }
 
 fn refuse(reason: impl Into<String>) -> Error {
@@ -54,7 +55,12 @@ impl Bundle {
             passphrase,
             manifest,
             manifest_hash,
+            limits,
         })
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
     }
 
     pub fn manifest(&self) -> &Manifest {

@@ -1,9 +1,10 @@
 mod output;
 mod prompt;
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 
 use anyhow::{Context, Result, anyhow, bail};
 use carryon_core::agent::AgentRoots;
@@ -11,6 +12,7 @@ use carryon_core::bundle::Bundle;
 use carryon_core::pack::{self, Limits, PackOptions};
 use carryon_core::passphrase::Passphrase;
 use carryon_core::scan::{ScanOptions, scan};
+use carryon_core::setup::{self, SetupPlan};
 use carryon_core::state::StateDir;
 use carryon_core::unpack::{self, UnpackOptions};
 use carryon_core::{APP_NAME, Error, undo};
@@ -42,6 +44,21 @@ enum Command {
     Pack(PackArguments),
     /// Bring the contents of a file into a project folder on this computer.
     Unpack(UnpackArguments),
+    /// Finish getting a project ready, if something did not work the first time.
+    Setup {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Do not ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Run a program with the tools and packages of the project, such as
+    /// 'carryon run npm run dev'. Without a program, open a shell.
+    Run {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
     /// Take back the last unpack.
     Undo {
         /// Take back this one instead. Its name was shown after unpacking.
@@ -71,6 +88,9 @@ struct UnpackArguments {
     /// Also bring .claude/settings.local.json, which can run commands.
     #[arg(long)]
     local_settings: bool,
+    /// Do not download tools or install packages. Only show the commands.
+    #[arg(long)]
+    no_setup: bool,
     /// Do not ask for confirmation.
     #[arg(short, long)]
     yes: bool,
@@ -131,7 +151,7 @@ struct PackArguments {
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) if is_closed_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
             // A failure to print the error leaves nothing else to do.
@@ -147,7 +167,7 @@ fn is_closed_pipe(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<ExitCode> {
     let mut out = io::stdout().lock();
     match cli.command {
         Command::Scan { path, json, light } => {
@@ -166,10 +186,108 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Pack(arguments) => pack(&mut out, arguments)?,
-        Command::Unpack(arguments) => unpack(&mut out, arguments)?,
+        Command::Unpack(arguments) => return unpack(&mut out, arguments),
+        Command::Setup { path, yes } => {
+            let state = StateDir::from_env()?;
+            let plan = setup::unfinished(&state, &path)?;
+            if plan.is_empty() {
+                writeln!(out, "Everything is ready.")?;
+                output::missing(&mut out, &plan.missing)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            output::setup_plan(&mut out, &plan)?;
+            if !yes && !prompt::confirm(&mut out, "Do this now?")? {
+                writeln!(out, "Nothing was changed.")?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            return set_up(&mut out, &plan, &plan.missing, &state);
+        }
+        Command::Run { command } => {
+            // The program writes to the terminal itself.
+            drop(out);
+            return run_program(&command);
+        }
         Command::Undo { id, yes } => undo(&mut out, id.as_deref(), yes)?,
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Shows what is going on. The programs write to the same terminal.
+struct Terminal<'a, W: Write>(&'a mut W);
+
+impl<W: Write> setup::Host for Terminal<'_, W> {
+    fn starts(&mut self, action: &setup::Action<'_>) {
+        let _ = writeln!(self.0, "\n{}", output::action(action));
+    }
+
+    fn run(&mut self, command: &mut process::Command) -> io::Result<bool> {
+        self.0.flush()?;
+        Ok(command.status()?.success())
+    }
+}
+
+/// Everything was agreed to. The project is in place even when this fails.
+fn set_up(
+    out: &mut impl Write,
+    plan: &SetupPlan,
+    missing: &[String],
+    state: &StateDir,
+) -> Result<ExitCode> {
+    let failures = plan
+        .run(state, &mut Terminal(out))
+        .context("the project is in place, but getting it ready stopped")?;
+    if failures.is_empty() {
+        writeln!(out, "\nEverything is ready.")?;
+    } else {
+        output::failures(out, &failures)?;
+    }
+    output::missing(out, missing)?;
+    output::how_to_start(out, plan)?;
+    Ok(if failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn run_program(words: &[OsString]) -> Result<ExitCode> {
+    let state = StateDir::from_env()?;
+    let here = std::env::current_dir().context("could not find the current folder")?;
+    let shell = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let shell = if cfg!(windows) {
+        shell("COMSPEC").unwrap_or_else(|| "cmd".into())
+    } else {
+        shell("SHELL").unwrap_or_else(|| "/bin/sh".into())
+    };
+    let (program, arguments) = match words {
+        [] => (&shell, words),
+        [program, arguments @ ..] => (program, arguments),
+    };
+    let program = program
+        .to_str()
+        .context("the name of the program is not valid Unicode")?;
+    let mut command = setup::command(&state, &here, program)?;
+    command.args(arguments);
+    start(&mut command).with_context(|| format!("could not run {program}"))
+}
+
+/// The program takes the place of this one, so that Ctrl-C and everything else
+/// works as usual.
+#[cfg(unix)]
+fn start(command: &mut process::Command) -> Result<ExitCode> {
+    use std::os::unix::process::CommandExt;
+    Err(command.exec().into())
+}
+
+#[cfg(not(unix))]
+fn start(command: &mut process::Command) -> Result<ExitCode> {
+    let status = command.status()?;
+    let code = status.code().and_then(|c| u8::try_from(c).ok());
+    Ok(match code {
+        Some(code) => ExitCode::from(code),
+        None if status.success() => ExitCode::SUCCESS,
+        None => ExitCode::FAILURE,
+    })
 }
 
 fn limits(files: usize, gib: u64) -> Limits {
@@ -179,7 +297,7 @@ fn limits(files: usize, gib: u64) -> Limits {
     }
 }
 
-fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<()> {
+fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<ExitCode> {
     if arguments.passphrase_stdin && !arguments.yes && !arguments.dry_run {
         bail!("--passphrase-stdin needs --yes or --dry-run, because it leaves no way to answer");
     }
@@ -198,19 +316,24 @@ fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<()> {
     options.code = !arguments.no_code;
     options.replace = arguments.replace;
     options.local_settings = arguments.local_settings;
+    options.setup = !arguments.no_setup;
     let plan = unpack::plan(&bundle, &options)?;
     output::unpack_plan(out, bundle.manifest(), &plan)?;
     if arguments.dry_run {
         writeln!(out, "\nNothing was changed.")?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
-    if plan.is_empty() {
+    let setup = plan.setup.as_ref();
+    if plan.is_empty() && setup.is_none_or(SetupPlan::is_empty) {
         writeln!(out, "\nThere is nothing to change.")?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if !arguments.yes && !prompt::confirm(out, "Make these changes?")? {
         writeln!(out, "Nothing was changed.")?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let (true, Some(setup)) = (plan.is_empty(), setup) {
+        return set_up(out, setup, &plan.missing_programs, &options.state);
     }
 
     writeln!(out)?;
@@ -226,8 +349,12 @@ fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<()> {
         Error::RollbackFailed { .. } | Error::Busy | Error::Interrupted => e.into(),
         e => anyhow!(e).context("unpacking stopped, and everything is as it was before"),
     })?;
+    let code = match setup {
+        Some(setup) => set_up(out, setup, &plan.missing_programs, &options.state)?,
+        None => ExitCode::SUCCESS,
+    };
     output::unpacked(out, &plan, &id)?;
-    Ok(())
+    Ok(code)
 }
 
 fn undo(out: &mut impl Write, id: Option<&str>, yes: bool) -> Result<()> {

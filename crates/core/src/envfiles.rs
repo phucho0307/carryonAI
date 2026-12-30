@@ -75,7 +75,7 @@ pub(crate) struct EnvScan {
 /// Folders that are never copied.
 #[derive(Debug, Default)]
 pub(crate) struct LeftOut {
-    /// They only work in the place where they were made.
+    /// They only work in the place where they were made, so they are made again.
     pub environments: Vec<String>,
     /// Tools fill them again by themselves.
     pub caches: Vec<String>,
@@ -105,7 +105,9 @@ pub(crate) fn find(project: &Project, tracked: &BTreeSet<String>, depth: Depth) 
         let kind = if path.join(".git").exists() {
             // Another repository, or a submodule.
             &mut left_out.repositories
-        } else if path.join("pyvenv.cfg").exists() || path.join("conda-meta").is_dir() {
+        } else if (path.join("pyvenv.cfg").exists() || path.join("conda-meta").is_dir())
+            && !has_tracked(relative)
+        {
             &mut left_out.environments
         } else if !depth.everything {
             return !SKIPPED_FOLDERS.contains(&name);

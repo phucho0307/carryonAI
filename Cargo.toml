@@ -13,10 +13,12 @@ repository = "https://github.com/phucho0307/carryonAI"
 age = { version = "0.13", default-features = false }
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
+flate2 = "1"
 getrandom = "0.4"
 globset = { version = "0.4", default-features = false }
 jiff = { version = "1", features = ["serde"] }
 rpassword = "7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 sha2 = "0.11"
@@ -24,8 +26,10 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = "2"
 toml = "1"
+ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["serde", "v4"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zstd = "0.14"
 
 [workspace.lints.rust]

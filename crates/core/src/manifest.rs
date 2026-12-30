@@ -12,8 +12,9 @@ use crate::envfiles::is_env_name;
 use crate::git::Remote;
 use crate::library::{self, is_library_folder};
 use crate::paths::PathStyle;
+use crate::python::Environment;
 use crate::remote;
-use crate::runtime::{Runtimes, is_known_install};
+use crate::runtime::{Runtimes, is_known_install, is_known_manager, is_known_program};
 use crate::select::is_login_name;
 
 pub const FORMAT_VERSION: u32 = 2;
@@ -34,6 +35,9 @@ pub struct Manifest {
     /// Folders in the project that are empty.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// Python environments, which are made again.
+    #[serde(default)]
+    pub environments: Vec<Environment>,
     /// Every other file in the bundle, in the order they are stored.
     pub entries: Vec<Entry>,
 }
@@ -221,9 +225,14 @@ impl Manifest {
         self.check_entries()?;
         self.check_git()?;
         self.check_agents()?;
-        require(self.runtimes.installs.iter().all(is_known_install), || {
-            "it suggests an install command that this tool does not know".into()
-        })
+        // All of this is run or downloaded after the user agrees.
+        let tools = &self.runtimes;
+        require(
+            tools.installs.iter().all(is_known_install)
+                && tools.managers.iter().all(is_known_manager)
+                && tools.programs.iter().all(|p| is_known_program(p)),
+            || "it suggests an install command that this tool does not know".into(),
+        )
     }
 
     /// The files of a library folder, with their location in it.
@@ -320,6 +329,34 @@ impl Manifest {
             require(is_new && folders.insert(key), || {
                 format!("the folder {folder:?} appears twice")
             })?;
+        }
+        // Environments are folders that hold nothing from the bundle.
+        let mut environments = BTreeSet::new();
+        for Environment { path, .. } in &self.environments {
+            entry_path::check(path).map_err(|e| format!("the folder name {path:?} {e}"))?;
+            require(environments.insert(collision_key(path)), || {
+                format!("the environment {path:?} appears twice")
+            })?;
+        }
+        require(self.environments.iter().all(Environment::is_valid), || {
+            "a Python environment has a name or version that is not valid".into()
+        })?;
+        let parents = |place: &str| {
+            let ends = place.match_indices('/');
+            ends.map(|(end, _)| place[..end].to_owned())
+                .collect::<Vec<String>>()
+        };
+        let is_taken = |p: &String| placed.contains_key(p) || libraries.contains(p);
+        let mut clash = environments.iter().find(|e| {
+            let is_inside = |p: &String| is_taken(p) || environments.contains(p);
+            is_taken(e) || folders.contains(*e) || parents(e).iter().any(is_inside)
+        });
+        let mut known = placed.keys().chain(&folders).chain(&libraries);
+        clash = clash.or_else(|| {
+            known.find(|place| parents(place).iter().any(|p| environments.contains(p)))
+        });
+        if let Some(place) = clash {
+            return Err(format!("{place:?} and an environment want the same place"));
         }
         // A file or a link cannot also be a folder, and a library folder holds
         // nothing else.

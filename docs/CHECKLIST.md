@@ -19,8 +19,8 @@ that is on GitHub, not your most important one. It takes about 15 minutes.
    folder does not exist.
 7. [ ] Run the same without `--dry-run` and answer `y`.
 8. [ ] In the new folder, `git status` and `git log` show the change and the commit from step 2.
-9. [ ] The app starts without installing anything, so the libraries and the env values arrived. This
-   needs the same kind of computer. If not, run the install command that was shown first.
+9. [ ] It says "Everything is ready". The app starts with the command that was shown, or with your
+   usual one, without installing anything yourself.
 10. [ ] Run the `claude --resume …` line that was shown. Ask "which word did I tell you?". It says
     pineapple. **This is the most important step.**
 11. [ ] It asks for permission as usual, and did not take over a more open mode from laptop A.
@@ -41,6 +41,8 @@ If a step fails, write down the step, both systems, and the versions from `claud
 - Chats with subagents, saved tool results, and memory
 - Old and compressed Codex chats
 - Libraries on macOS and Windows, and between Macs with different processors
+- Getting ready on a laptop without Node.js and Python, also from a Mac to Windows and back
+- Ctrl-C in a program that was started with `carryon run` on Windows
 - Large projects, Git LFS, and projects with Windows line endings
 - Passphrase questions in the usual terminals on macOS and Windows
 - `git clone` with your own way to log in

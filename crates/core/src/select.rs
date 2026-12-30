@@ -11,6 +11,7 @@ use crate::entry_path::{self, collision_key};
 use crate::envfiles::{self, Depth, ProjectFile, is_env_name};
 use crate::library::LibraryFolder;
 use crate::project::{Project, canonical};
+use crate::python::{self, Environment};
 use crate::warning::{Warning, WarningCode, list};
 use crate::{BUNDLE_EXTENSION, Error, Result};
 
@@ -23,6 +24,7 @@ pub(crate) struct Selected {
     pub included: Vec<ProjectFile>,
     pub libraries: Vec<LibraryFolder>,
     pub folders: Vec<String>,
+    pub environments: Vec<Environment>,
     /// Names of all files that were seen in the project.
     pub seen: BTreeSet<String>,
     pub warnings: Vec<Warning>,
@@ -207,17 +209,42 @@ fn add_libraries(out: &mut Selected, filter: &mut Filter, found: &mut envfiles::
     }
 }
 
-fn warn_left_out(warnings: &mut Vec<Warning>, left_out: &envfiles::LeftOut, request: &Request<'_>) {
-    if !left_out.environments.is_empty() {
-        warnings.push(Warning::new(
+/// Reads the packages of Python environments.
+fn add_environments(out: &mut Selected, root: &Path, left_out: &envfiles::LeftOut) {
+    let mut unknown = Vec::new();
+    let mut others = Vec::new();
+    for path in &left_out.environments {
+        match python::read(root, path) {
+            Some(found) => {
+                others.extend(found.others.iter().cloned());
+                out.environments.push(found);
+            }
+            None => unknown.push(path.clone()),
+        }
+    }
+    if !unknown.is_empty() {
+        out.warnings.push(Warning::new(
             WarningCode::LibrarySkipped,
             format!(
-                "Python environments only work on the computer that made them, so these are not \
-                 included: {}. Make them again on the other computer.",
-                list(&left_out.environments)
+                "Python environments only work on the computer that made them, and these are of a \
+                 kind that cannot be made again for you: {}.",
+                list(&unknown)
             ),
         ));
     }
+    if !others.is_empty() {
+        out.warnings.push(Warning::new(
+            WarningCode::LibrarySkipped,
+            format!(
+                "These Python packages are not from the usual server, so you may have to install \
+                 them yourself on the other computer: {}.",
+                list(&others)
+            ),
+        ));
+    }
+}
+
+fn warn_left_out(warnings: &mut Vec<Warning>, left_out: &envfiles::LeftOut, request: &Request<'_>) {
     if !left_out.caches.is_empty() {
         warnings.push(Warning::new(
             WarningCode::FileSkipped,
@@ -287,6 +314,9 @@ pub(crate) fn select(
     let mut found = envfiles::find(project, request.tracked, depth)?;
     let mut links = Vec::new();
     add_libraries(&mut out, &mut filter, &mut found);
+    if request.libraries {
+        add_environments(&mut out, &project.root, &found.left_out);
+    }
     if request.ignored {
         warn_left_out(&mut out.warnings, &found.left_out, request);
         let folders = std::mem::take(&mut found.empty).into_iter();
@@ -295,9 +325,15 @@ pub(crate) fn select(
             .collect();
     }
     // A project without a .gitignore file lists all packages as new files.
-    let in_library = |path: &str| {
+    let environments = &found.left_out.environments;
+    let mut skipped = BTreeSet::new();
+    let mut in_library = |path: &str| {
         let mut parents = path.match_indices('/').map(|(end, _)| &path[..end]);
-        parents.any(|parent| out.libraries.iter().any(|l| l.path == parent))
+        parents.any(|parent| {
+            let environment = environments.iter().find(|e| *e == parent);
+            skipped.extend(environment.cloned());
+            environment.is_some() || out.libraries.iter().any(|l| l.path == parent)
+        })
     };
 
     for path in request.untracked {
@@ -319,6 +355,14 @@ pub(crate) fn select(
         if filter.accept(&file) {
             out.untracked.push(file);
         }
+    }
+
+    if !request.libraries && !skipped.is_empty() {
+        let skipped: Vec<String> = skipped.into_iter().collect();
+        out.warnings.push(Warning::new(
+            WarningCode::LibrarySkipped,
+            format!("Python environments are not included: {}.", list(&skipped)),
+        ));
     }
 
     out.seen = found

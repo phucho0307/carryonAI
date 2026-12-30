@@ -27,6 +27,8 @@ pub struct Undo {
     pub restores: Vec<PathBuf>,
     dir: PathBuf,
     journal: Journal,
+    /// What is known about the needs of the project.
+    record: PathBuf,
     /// Held until the end.
     _locked: Locked,
 }
@@ -55,6 +57,7 @@ pub fn find(state: &StateDir, id: Option<&str>) -> Result<Undo> {
         deletes: Vec::new(),
         restores: Vec::new(),
         dir,
+        record: state.record(&journal.target),
         journal,
         _locked: locked,
     };
@@ -72,6 +75,10 @@ pub fn find(state: &StateDir, id: Option<&str>) -> Result<Undo> {
                 true => undo.restores.push(swap.path.clone()),
                 false => undo.deletes.push(swap.path.clone()),
             },
+            Step::InstallFolder(install) => match install.old {
+                Some(_) => undo.restores.push(install.path.clone()),
+                None => undo.deletes.push(install.path.clone()),
+            },
             Step::RemoveFile { base, place, .. } => undo.restores.push(base.join(place)),
             Step::CreateProject { .. } => undo.deletes_project = true,
             Step::UpdateRepo { .. } => undo.reverts_code = true,
@@ -85,6 +92,7 @@ impl Undo {
     /// something was edited since the unpack. The backup is deleted after.
     pub fn run(mut self) -> Result<()> {
         self.journal.undo(&self.dir)?;
+        crate::setup::forget(&self.record, &self.dir)?;
         remove_all(&self.dir)
     }
 }

@@ -3,10 +3,11 @@ mod common;
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use common::{Bundle, CHAT_SECRET, ENV_SECRET, Lab, PASSPHRASE};
+use common::{Bundle, CHAT_SECRET, ENV_SECRET, Forge, Lab, PASSPHRASE};
+use serde_json::json;
 
 const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -217,6 +218,7 @@ fn unpacks_with_a_clone_and_takes_it_back() {
         "--to",
         "../new",
         "--yes",
+        "--no-setup",
         "--passphrase-stdin",
     ];
     let out = carryon_with_input(&two, &args, PASSPHRASE);
@@ -361,4 +363,141 @@ fn packs_everything_unless_asked_for_less() {
     assert_eq!(some.below("include/"), ["ignored/data.db"]);
     let little = pack(&["--light"]);
     assert!(little.below("libraries/").is_empty() && little.below("include/").is_empty());
+}
+
+/// A computer with Git and nothing else for programming.
+fn bare_computer(lab: &Lab, args: &[&str], folder: &Path, input: &str) -> Output {
+    let path = std::env::var_os("PATH").unwrap();
+    let programs = ["node", "npm", "python", "python3", "uv", "pnpm"];
+    let is_bare = |dir: &PathBuf| {
+        let mut files = programs
+            .iter()
+            .flat_map(|p| ["", ".exe", ".cmd"].map(|end| dir.join(format!("{p}{end}"))));
+        !files.any(|f| f.exists())
+    };
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).filter(is_bare).collect();
+    if cfg!(unix) {
+        // They can be in the same folder as Git and the shell.
+        let own = lab.base.join("programs");
+        fs::create_dir_all(&own).unwrap();
+        #[cfg(unix)]
+        for name in [
+            "git", "sh", "env", "uname", "dirname", "basename", "sed", "readlink", "cat",
+        ] {
+            let found = std::env::split_paths(&path).map(|d| d.join(name));
+            if let Some(file) = found.into_iter().find(|f| f.exists()) {
+                let _ = std::os::unix::fs::symlink(file, own.join(name));
+            }
+        }
+        dirs = vec![own];
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_carryon"))
+        .args(args)
+        .current_dir(folder)
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("HOME", &lab.base)
+        .env("USERPROFILE", &lab.base)
+        .env("APPDATA", lab.base.join("roaming"))
+        .env("LOCALAPPDATA", lab.base.join("local"))
+        .env("CLAUDE_CONFIG_DIR", lab.claude())
+        .env("CODEX_HOME", lab.codex())
+        .env("CARRYON_STATE_DIR", lab.state())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+/// The only test that uses the network. Run it with `cargo test -- --ignored`.
+#[test]
+#[ignore = "downloads real tools"]
+fn really_gets_a_project_ready() {
+    const PNPM_LOCK: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+        is-number:\n        specifier: 7.0.0\n        version: 7.0.0\n\npackages:\n\n  \
+        is-number@7.0.0:\n    resolution: {integrity: INTEGRITY}\n\nsnapshots:\n\n  \
+        is-number@7.0.0: {}\n";
+    const INTEGRITY: &str = "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==";
+    let one = Lab::with_repo();
+    let package = |manager: &str| {
+        let json = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": manager,
+            "dependencies": {"is-number": "7.0.0"},
+        });
+        json.to_string()
+    };
+    let lock = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {"name": "app", "version": "1.0.0", "dependencies": {"is-number": "7.0.0"}},
+            "node_modules/is-number": {
+                "version": "7.0.0",
+                "resolved": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+                "integrity": INTEGRITY,
+            },
+        },
+    });
+    one.write("package.json", package("npm@10.9.0"));
+    one.write("package-lock.json", lock.to_string());
+    one.write("web/package.json", package("pnpm@10.28.0"));
+    one.write(
+        "web/pnpm-lock.yaml",
+        PNPM_LOCK.replace("INTEGRITY", INTEGRITY),
+    );
+    let script = "console.log('node', process.version, require('is-number')(1))";
+    one.write("index.js", script);
+    one.write("web/index.js", script);
+    one.write(
+        "app.py",
+        "import idna, sys\nprint('python', sys.version_info[:2], idna.__version__)\n",
+    );
+    one.write(".gitignore", "node_modules/\n.venv/\n");
+    one.commit("app");
+    let mut forge = Forge::from(&one.pack_with(&one.full_options()));
+    forge.manifest["runtimes"]["installed"] = json!([{"runtime": "node", "version": "22.12.0"}]);
+    forge.manifest["environments"] = json!([{
+        "path": ".venv",
+        "python": "3.12.4",
+        "packages": [{"name": "idna", "version": "3.7"}, {"name": "pip", "version": "24.2"}],
+    }]);
+
+    let two = Lab::new();
+    forge.save(&two.bundle());
+    let args = [
+        "unpack",
+        "../out.carryon",
+        "--to",
+        "../new app",
+        "--yes",
+        "--passphrase-stdin",
+    ];
+    let out = bare_computer(&two, &args, &two.project, PASSPHRASE);
+    let shown = text(&out);
+    assert!(out.status.success(), "{shown}");
+    assert!(shown.contains("Everything is ready"), "{shown}");
+
+    let target = two.base.join("new app");
+    for (folder, command, expected) in [
+        ("", &["run", "node", "index.js"][..], "node v22.12.0 true"),
+        ("web", &["run", "node", "index.js"], "node v22.12.0 true"),
+        ("web", &["run", "pnpm", "--version"], "10.28.0"),
+        ("", &["run", "npm", "--version"], "10."),
+        ("", &["run", "python", "app.py"], "python (3, 12) 3.7"),
+        ("", &["run", "pip", "--version"], "pip 24.2"),
+    ] {
+        let out = bare_computer(&two, command, &target.join(folder), "");
+        let shown = text(&out);
+        assert!(
+            shown.starts_with(expected),
+            "{command:?} in {folder:?}: {shown}"
+        );
+    }
+    let out = bare_computer(&two, &["run", "node", "-e", "process.exit(7)"], &target, "");
+    assert_eq!(out.status.code(), Some(7));
+
+    let out = bare_computer(&two, &["undo", "--yes"], &two.project, "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!target.exists());
 }

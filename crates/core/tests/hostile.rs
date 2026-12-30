@@ -502,6 +502,41 @@ fn refuses_dangerous_libraries() {
         forge.save(&lab.bundle());
         refusal(&lab);
     }
+    // Environments are made again, so nothing in them can come from the file.
+    let environment = |path: &str, python: &str, name: &str, version: &str| json!({"path": path, "python": python, "packages": [{"name": name, "version": version}]});
+    let mut forge = copy(&good);
+    forge.manifest["environments"] = json!([environment("api/.venv", "3.12.4", "flask", "3.0.3")]);
+    forge.save(&lab.bundle());
+    lab.open().unwrap();
+    for bad in [
+        environment("../.venv", "3.12.4", "flask", "1"),
+        environment(".git/hooks", "3.12.4", "flask", "1"),
+        environment("node_modules", "3.12.4", "flask", "1"),
+        environment("node_modules/a", "3.12.4", "flask", "1"),
+        environment("packages", "3.12.4", "flask", "1"),
+        environment("packages/own/index.js", "3.12.4", "flask", "1"),
+        environment("api/.venv", "3.12", "flask", "1"),
+        environment("api/.venv", "3.12.4 --x", "flask", "1"),
+        environment("api/.venv", "3.12.4", "--index-url", "1"),
+        environment("api/.venv", "3.12.4", "a\n-r x", "1"),
+        environment("api/.venv", "3.12.4", "a @ https://x", "1"),
+        environment("api/.venv", "3.12.4", "a", "1 --index-url https://x"),
+        json!({"path": "v", "python": "3.12.4", "packages": [], "own": ["../x"]}),
+        json!({"path": "v", "python": "3.12.4", "packages": [], "own": [".git"]}),
+    ] {
+        let mut forge = copy(&good);
+        forge.manifest["environments"] = json!([bad]);
+        forge.save(&lab.bundle());
+        refusal(&lab);
+    }
+    let twice = environment("v", "3.12.4", "a", "1");
+    let inside = environment("v/w", "3.12.4", "a", "1");
+    for second in [&twice, &inside] {
+        let mut forge = copy(&good);
+        forge.manifest["environments"] = json!([twice, second]);
+        forge.save(&lab.bundle());
+        refusal(&lab);
+    }
     // Links count too.
     let links = (0..200_000).map(|n| json!({"path": format!("l{n}"), "target": "x"}));
     let mut forge = copy(&good);

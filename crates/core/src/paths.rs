@@ -143,6 +143,22 @@ fn path_hash(path: &str) -> String {
     digits.iter().rev().collect()
 }
 
+/// `%20` becomes a space. `None` when the result is not text.
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.bytes();
+    while let Some(byte) = rest.next() {
+        if byte == b'%' {
+            let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+            let value = digit(rest.next())? * 16 + digit(rest.next())?;
+            out.push(u8::try_from(value).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +233,14 @@ mod tests {
             &encode_project_path(&format!("{path}/sub")),
             &path
         ));
+    }
+
+    #[test]
+    fn decodes_addresses() {
+        assert_eq!(percent_decode("/a%20b/%C3%BC").as_deref(), Some("/a b/ü"));
+        for bad in ["%", "%2", "%zz", "%ff"] {
+            assert_eq!(percent_decode(bad), None, "{bad}");
+        }
     }
 
     #[test]

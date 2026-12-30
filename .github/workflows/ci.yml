@@ -30,6 +30,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # Downloads real tools to a computer that has none.
+      - run: cargo test --locked -p carryon-cli -- --ignored
 
   audit:
     runs-on: ubuntu-latest

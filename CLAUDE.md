@@ -9,7 +9,8 @@ they win. If a request would weaken them, say so and propose something safer.
 - Treat every bundle as hostile, even after it decrypts. Validate all of it before use.
 - No plaintext on disk before the user confirms, not even in a temporary folder. Private files are 0600 in 0700 folders.
 - Never discard or overwrite work on the target without a backup that `undo` restores.
-- No network calls, except `git clone` after the user confirms.
+- No network calls before the user confirms. After that only `git clone`, tools from their official
+  servers with a checksum, and the project's own package managers. Show all of it in the plan.
 - Tests use temporary folders and invented data only, never the real home folder.
 - `crates/core` never prints, prompts, or exits. Those belong in `crates/cli`.
 - Before each commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,

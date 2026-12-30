@@ -10,6 +10,7 @@ use crate::envfiles::{ProjectFile, is_env_name};
 use crate::git::{Git, GitState};
 use crate::library::LibraryFolder;
 use crate::project::Project;
+use crate::python::Environment;
 use crate::runtime::{self, Runtimes};
 use crate::select::{Request, select};
 use crate::warning::{Warning, WarningCode, list};
@@ -73,6 +74,8 @@ pub struct ScanReport {
     pub included_files: Vec<ProjectFile>,
     pub libraries: Vec<LibraryFolder>,
     pub empty_folders: Vec<String>,
+    /// Python environments, which are made again on the other computer.
+    pub environments: Vec<Environment>,
     /// Every branch and tag is included.
     pub full_history: bool,
     pub runtimes: Runtimes,
@@ -201,6 +204,7 @@ pub(crate) fn scan_project(
         included_files: selected.included,
         libraries: selected.libraries,
         empty_folders: selected.folders,
+        environments: selected.environments,
         full_history,
         runtimes,
         estimated_size,

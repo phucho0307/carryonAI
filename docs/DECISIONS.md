@@ -16,7 +16,7 @@ decided afterwards. Where they differ, this file wins.
 - **Everything, so that the project is the same on both computers, without any cloud.** This is
   the default since the owner asked for it, and replaces the rule to skip `node_modules` and
   other ignored files. It includes every commit, branch, and tag, all files that Git ignores,
-  installed libraries, and empty folders. The other computer needs no network.
+  installed libraries, and empty folders.
 - `--light` makes the small file from the original request: only unpushed commits of the current
   branch, and no ignored files except env files. Other branches with unpushed commits give a
   warning. With no usable remote, every branch and tag is included. `--no-libraries` leaves out
@@ -24,10 +24,9 @@ decided afterwards. Where they differ, this file wins.
 - Libraries are `node_modules`, `bower_components`, `Pods`, and the `vendor` folders of Composer
   and Bundler. They are moved and replaced as a whole. When they differ on the target, they are
   replaced after a backup, unless the code there is newer.
-- Libraries hold programs for one system and processor. When these differ, they are left out and
-  the install command is shown.
-- Always left out, with a message: Python environments, which only work where they were made;
-  caches that tools fill again; and other repositories inside the project.
+- Libraries hold programs for one system and processor. When these differ, they are installed again.
+- Always left out, with a message: caches that tools fill again, and other repositories inside the
+  project. Python environments only work where they were made, so they are made again.
 - "Unpushed" is compared with the last fetch, because the tool makes no network calls.
 - All chats started in the repository or a folder inside it, but not in other worktrees.
 - For Claude Code also subagent transcripts, saved tool results, and memory files. Memory is
@@ -42,6 +41,32 @@ decided afterwards. Where they differ, this file wins.
   nothing can be stored below one. All other links are left out.
 - `scan` works without a Git repository. `pack` does not.
 
+## Getting it ready to run
+
+- **The project has to run on the other computer without more work.** The owner asked for this. It
+  replaces the rule that install commands are only shown and never run. `--no-setup` keeps the old
+  behavior.
+- You are asked once. The plan lists every tool, its server, and every install command before that.
+- Node.js: the one that is there is used when it has the same main version and is not older.
+  Otherwise, the exact version of the first computer is downloaded. pnpm, Yarn, Bun, Poetry, PDM,
+  and Pipenv follow the same rule, and the version that the project names comes first.
+- Python: packing reads the names and versions of all packages in an environment, without running
+  it. The other computer makes the environment at the same place, with the same Python version, and
+  installs exactly these. On another system, or if that fails, it uses the files of the project,
+  with these versions where possible.
+- Only names and versions are packed. Packages from other places are listed by name, because their
+  address can hold a password.
+- Tools go into a folder of their own: `tools` in the state folder, or `~/.local/share/carryon/tools`
+  on macOS. Nothing is added to `PATH` or to settings, so `carryon run` is needed to use them.
+  `undo` leaves them there for other projects. You can delete the folder at any time, and
+  `carryon setup` gets them again.
+- Node.js is checked with the checksum from nodejs.org. This finds damage, but not a server that was
+  taken over. `uv`, which brings Python, has a fixed version and checksum in the program.
+- A failure while installing does not take the project back, because the code and chats are fine.
+  `carryon setup` goes on from there.
+- `undo` also takes back what was installed. Files that packages generated and Git ignores do not
+  count as your work, and may stay in a project that was there before.
+
 ## Unpacking
 
 - **Nothing from the bundle is written to disk before you agree**, not even to a temporary
@@ -50,8 +75,8 @@ decided afterwards. Where they differ, this file wins.
   target is touched.
 - The passphrase only proves who made the file, not that it is harmless. Every part of it is
   checked, and the checks when packing and unpacking are the same code.
-- Install commands are shown only when they are on a short list of known ones. A bundle cannot
-  suggest its own.
+- Install commands are used only when they are on a short list of known ones. A bundle cannot
+  suggest its own. Names and versions of packages can only hold letters, digits, and a few signs.
 - Only known path fields in chats are changed. Text inside messages keeps the old paths.
 - An existing target must be the same repository, without changes of its own. Its branch may
   only move forward. If it has other commits, unpacking stops, and `--no-code` brings the rest.

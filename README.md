@@ -1,8 +1,9 @@
 # carryonAI
 
-`carryon` makes a project on laptop B the same as on laptop A: code, files, installed libraries,
-`.env` files, and your Claude Code and Codex chats. It all goes into one encrypted file that you
-move yourself. There is no cloud and no account.
+`carryon` makes a project on laptop B the same as on laptop A, and ready to run: code, files,
+installed libraries, `.env` files, and your Claude Code and Codex chats. If laptop B lacks the right
+Node.js, Python, or packages, it gets those too. Everything of yours goes into one encrypted file
+that you move yourself. There is no cloud and no account.
 
 **Status: in development.** It passes its automatic tests on Linux, macOS, and Windows, but nobody
 has tried it on real laptops yet. Keep your own copy of anything important, and see the
@@ -29,8 +30,15 @@ you like, and send the passphrase another way. On the second computer:
 carryon unpack my-app.carryon --to my-app
 ```
 
-It shows what it will change, asks, and then shows how to continue your chats. If you change your
-mind, `carryon undo` puts everything back.
+It shows what it will change, asks once, and does all of it. Then start your app as usual, with
+`carryon run` in front if it says so:
+
+```sh
+cd my-app
+carryon run npm run dev
+```
+
+If you change your mind, `carryon undo` puts everything back.
 
 ## What is moved
 
@@ -38,17 +46,28 @@ mind, `carryon undo` puts everything back.
 |---|---|
 | All code, with every commit, branch, and change | Stashes, submodules, and Git LFS files |
 | New files, and files that Git ignores | Links, except in libraries |
-| Libraries, such as `node_modules` | Python environments. If the project lists its packages, you get the command to install them |
+| Libraries, such as `node_modules` | Databases and services outside the project folder, such as Docker |
+| The versions of Node.js, Python, and their package managers | Other languages. You are told what is missing |
+| Python environments: the same packages are installed again | Python packages from private servers, and Conda |
 | `.env` files | `.claude/settings.local.json`, unless you add `--include` |
 | Claude Code and Codex chats of this project, and Claude Code memory | Your logins and global settings, and chats of other projects |
 
-Libraries only work on the same kind of computer. From a Mac to Windows, for example, they are left
-out, and you get the command to install them.
+## Getting it ready to run
+
+- Libraries only work on the same kind of computer. From a Mac to Windows, for example, `carryon`
+  installs them again from the project's lockfile instead of copying them.
+- Tools that laptop B lacks are downloaded from nodejs.org, npmjs.com, and pypi.org into a folder of
+  `carryon`. Your other projects and settings do not change.
+- `carryon run <command>` uses these tools. `carryon run` alone opens a shell with them.
+- If something fails, for example because you are offline, the project is still there. Run
+  `carryon setup` in it to try again.
+- If nothing is missing, unpacking needs no internet.
 
 Useful options:
 
 - `carryon scan` shows what would be moved, and changes nothing.
 - `carryon unpack … --dry-run` shows the plan, and changes nothing.
+- `carryon unpack … --no-setup` downloads and installs nothing, and shows the commands instead.
 - `carryon unpack … --no-code` brings only chats and env files.
 - `carryon unpack … --replace` replaces files that Git does not know and that differ, after a backup.
 - `carryon pack --light` makes a small file without libraries, ignored files, and commits that are

@@ -29,24 +29,30 @@ passwords:
 | Something goes wrong halfway | Everything is put back. After a crash, `carryon undo` does it |
 | Others use the same computer | On Linux and macOS, the file, env files, chats, and backups can only be read by you. On Windows this depends on the folder |
 
-A file is refused when it has names that lead out of the project, links that do, devices, repeated names,
-names that are the same on some systems, hidden data, contents that do not match its list, too much
-data, Git addresses that could run a command, chat logins, or install commands that `carryon` does
-not know. The full list is in [docs/FORMAT.md](docs/FORMAT.md).
+A file is refused when it has names that lead out of the project, links that do, devices, repeated
+names, names that are the same on some systems, hidden data, contents that do not match its list,
+too much data, Git addresses that could run a command, chat logins, install commands that `carryon`
+does not know, or package names that could be something else. The full list is in [docs/FORMAT.md](docs/FORMAT.md).
 
 `carryon` also
 
 - writes nothing from the file to disk before you agree
 - never writes through links in your project or your chat folders
 - never moves Claude or Codex logins, Git hooks, or Git settings
-- never runs anything from the project, and never runs install commands, only shows them
-- does not use the network, except for `git clone` of the address that it showed you
+- runs nothing and does not use the network before you agree. The plan shows every address, tool,
+  and install command first. `--no-setup` leaves all tools and installs out
+- downloads tools only over a secure connection and from their official servers, and checks them
+  against a checksum
+- sends nothing about you or the project to those servers, apart from the names of the packages that
+  the package managers ask for
 - never prints chat contents or env values
 
 ## What it does not protect against
 
-- **The code itself.** A project from someone else can hold harmful code, like any download. Look
-  at it before you run it, install its packages, or open it in an editor.
+- **The code itself.** A project from someone else can hold harmful code, like any download.
+  **Installing its packages already runs code**, so unpack a project that you do not fully trust with
+  `--no-setup`, and look at it before you run it or open it in an editor. Take extra care with
+  `--yes`, which does not ask.
 - **Files that make other programs run commands**, such as `.vscode/tasks.json` or
   `.claude/settings.json`. You get a warning for well-known ones that are new. Ones that are part
   of the Git history are not listed.
@@ -57,6 +63,6 @@ not know. The full list is in [docs/FORMAT.md](docs/FORMAT.md).
 - **Other programs on your computer** that run as you can read everything you can.
 - **Backups.** The last 3 unpacks can be undone. For that, replaced env files and chats are kept in
   a private folder, not encrypted. Replaced libraries are kept in `.git/carryon` of the project.
-  [docs/DECISIONS.md](docs/DECISIONS.md) says where. You can
-  delete that folder at any time when no unpack is running.
+  [docs/DECISIONS.md](docs/DECISIONS.md) says where. You can delete that folder at any time when no
+  unpack is running.
 - **Traces on the disk.** Deleted files can sometimes be recovered. Use full disk encryption.

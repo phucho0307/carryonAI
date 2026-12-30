@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 
 use crate::fsutil::{create_private_dir, remove_all};
-use crate::hash::hex;
+use crate::hash::{hash_text, hex};
 use crate::journal::{JOURNAL, Journal};
 use crate::project::canonical;
 use crate::{APP_NAME, Error, Result};
@@ -15,11 +15,17 @@ use crate::{APP_NAME, Error, Result};
 const KEPT: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateDir(PathBuf);
+pub struct StateDir {
+    path: PathBuf,
+    /// Downloaded tools.
+    tools: PathBuf,
+}
 
 impl StateDir {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
+        let path = path.into();
+        let tools = path.join("tools");
+        Self { path, tools }
     }
 
     /// `CARRYON_STATE_DIR`, or the usual place of the system.
@@ -30,7 +36,7 @@ impl StateDir {
                 .map(PathBuf::from)
         };
         if let Some(path) = variable(&format!("{}_STATE_DIR", APP_NAME.to_uppercase())) {
-            return Ok(Self(path));
+            return Ok(Self::new(path));
         }
         let home = || std::env::home_dir().ok_or(Error::NoHomeDirectory);
         let parent = if cfg!(windows) {
@@ -40,16 +46,31 @@ impl StateDir {
         } else {
             variable("XDG_STATE_HOME").map_or_else(|| home().map(|h| h.join(".local/state")), Ok)?
         };
-        Ok(Self(parent.join(APP_NAME)))
+        let mut state = Self::new(parent.join(APP_NAME));
+        if cfg!(target_os = "macos") {
+            // The usual place has a space in it, which some tools cannot handle.
+            state.tools = home()?.join(".local/share").join(APP_NAME).join("tools");
+        }
+        Ok(state)
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    pub(crate) fn tools(&self) -> &Path {
+        &self.tools
+    }
+
+    /// Where a project's needs are remembered.
+    pub(crate) fn record(&self, project: &Path) -> PathBuf {
+        let name = hash_text(&project.to_string_lossy());
+        self.path.join("projects").join(format!("{name}.json"))
     }
 
     /// Whether an unpack stopped halfway. Changes nothing.
     pub(crate) fn is_interrupted(&self) -> Result<bool> {
-        let unpacks = self.0.join("unpacks");
+        let unpacks = self.path.join("unpacks");
         let Ok(entries) = fs::read_dir(&unpacks) else {
             return Ok(false);
         };
@@ -64,8 +85,8 @@ impl StateDir {
 
     /// Makes sure that no other command changes anything at the same time.
     pub(crate) fn lock(&self) -> Result<Locked> {
-        create_private_dir(&self.0)?;
-        let root = canonical(&self.0)?;
+        create_private_dir(&self.path)?;
+        let root = canonical(&self.path)?;
         make_private(&root)?;
         let path = root.join("lock");
         let mut options = File::options();

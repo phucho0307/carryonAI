@@ -144,6 +144,16 @@ pub enum Error {
     EditedSince(String),
     #[error("{} cannot be read. It may be damaged or from a newer version", .0.display())]
     JournalUnreadable(PathBuf),
+    #[error("could not download {url}: {reason}")]
+    Download { url: String, reason: &'static str },
+    #[error("{0} was not found on this computer")]
+    ProgramMissing(String),
+    #[error("{0} stopped with an error. Its message is above")]
+    ProgramFailed(String),
+    #[error("{0} is not a Python environment, so it is not replaced")]
+    NotAnEnvironment(String),
+    #[error("there is no project from {APP_NAME} in this folder")]
+    NoSetup,
     #[error("could not write the bundle")]
     WriteBundle(#[source] io::Error),
 }

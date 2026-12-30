@@ -25,6 +25,7 @@ use crate::restore::RepoChange;
 use crate::rewrite::{PathMap, Rewriter};
 use crate::runtime::{self, Install, Installed, Requirement, Runtime};
 use crate::select::is_local_settings;
+use crate::setup::SetupPlan;
 use crate::state::StateDir;
 use crate::warning::{Warning, WarningCode, count, list};
 use crate::{Error, Result};
@@ -41,6 +42,8 @@ pub struct UnpackOptions {
     pub replace: bool,
     /// Also bring `.claude/settings.local.json`, which can run commands.
     pub local_settings: bool,
+    /// Plan what else the project needs to run here.
+    pub setup: bool,
 }
 
 impl UnpackOptions {
@@ -52,6 +55,7 @@ impl UnpackOptions {
             code: true,
             replace: false,
             local_settings: false,
+            setup: true,
         }
     }
 }
@@ -197,8 +201,11 @@ pub struct UnpackPlan {
     pub required: Vec<Requirement>,
     /// Runtime versions on the other computer.
     pub other_computer: Vec<Installed>,
-    /// Commands to run afterwards. This tool never runs them.
+    /// Commands to run afterwards.
     pub installs: Vec<Install>,
+    /// Does the same as these commands, and also gets missing tools. `None`
+    /// when it was not asked for.
+    pub setup: Option<SetupPlan>,
     /// Programs that are needed and not found here.
     pub missing_programs: Vec<String>,
     pub warnings: Vec<Warning>,
@@ -1043,8 +1050,8 @@ impl<'a> Planner<'a> {
             self.warnings.push(Warning::new(
                 WarningCode::LibrarySkipped,
                 format!(
-                    "These libraries were made for {} on {} and do not work here, so install them \
-                     again: {}.",
+                    "These libraries were made for {} on {} and do not work here, so they are not \
+                     copied but installed again: {}.",
                     source.os,
                     source.arch,
                     list(&wrong)
@@ -1052,7 +1059,8 @@ impl<'a> Planner<'a> {
             ));
         }
         let modules = |l: &LibraryPlan| l.is_written() && l.path.ends_with("node_modules");
-        if self.libraries.iter().any(modules)
+        if !self.options.setup
+            && self.libraries.iter().any(modules)
             && let Some((there, here)) = runtime::other_node(&self.manifest.runtimes)
         {
             self.warnings.push(Warning::new(
@@ -1160,11 +1168,31 @@ impl<'a> Planner<'a> {
                 && libraries.any(|l| {
                     let folder = l.path.strip_suffix("node_modules");
                     folder.is_some_and(|f| f.trim_end_matches('/') == install.folder)
-                        && (l.is_written() || l.action == LibraryAction::AlreadyThere)
+                        && l.action != LibraryAction::WrongSystem
                 })
         };
         let installs = runtimes.installs.iter().filter(|i| !has_modules(i));
         let installs = installs.cloned().collect();
+        let (setup, mut missing_programs) = if self.options.setup && self.options.code {
+            let state = &self.options.state;
+            let setup = SetupPlan::new(state, &self.target, self.manifest, has_modules);
+            let missing = setup.missing.clone();
+            (Some(setup), missing)
+        } else {
+            let mut missing = runtime::missing(runtimes);
+            missing.extend(runtime::missing_programs(&runtimes.programs));
+            (None, missing)
+        };
+        // To continue the chats.
+        let agents = self.manifest.agents.iter();
+        let programs: Vec<String> = agents
+            .filter(|a| !a.sessions.is_empty())
+            .map(|a| match a.agent {
+                AgentKind::ClaudeCode => "claude".to_owned(),
+                AgentKind::Codex => "codex".to_owned(),
+            })
+            .collect();
+        missing_programs.extend(runtime::missing_programs(&programs));
         UnpackPlan {
             target: self.target,
             creates_target,
@@ -1177,7 +1205,8 @@ impl<'a> Planner<'a> {
             required: runtimes.required.clone(),
             other_computer: runtimes.installed.clone(),
             installs,
-            missing_programs: runtime::missing(runtimes),
+            missing_programs,
+            setup,
             warnings: self.warnings,
             writes: self.writes,
             repo,

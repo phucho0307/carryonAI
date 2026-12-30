@@ -9,6 +9,8 @@ use carryon_core::manifest::{EntryKind, Manifest};
 use carryon_core::pack::{PackPlan, PackReport};
 use carryon_core::runtime::{Runtime, Runtimes};
 use carryon_core::scan::ScanReport;
+use carryon_core::setup::{Action, Failure, SetupPlan, SetupStep, Work};
+use carryon_core::tools::Tool;
 use carryon_core::undo::Undo;
 use carryon_core::unpack::{ChatAction, CodePlan, FileAction, LibraryAction, UnpackPlan};
 use carryon_core::warning::Warning;
@@ -97,8 +99,7 @@ pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan)
     match &plan.code {
         CodePlan::LeftOut => writeln!(out, "  left alone")?,
         CodePlan::Clone { remote } => {
-            writeln!(out, "  clone {}", name(&remote.url))?;
-            writeln!(out, "  This is the only step that uses the network.")?;
+            writeln!(out, "  clone {} (needs the internet)", name(&remote.url))?;
         }
         CodePlan::Restore => writeln!(out, "  restore the history from the file")?,
         CodePlan::NewRepository => writeln!(out, "  start a repository without commits")?,
@@ -205,28 +206,126 @@ pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan)
         writeln!(out, "  and {} more", plan.chats.len() - SHOWN)?;
     }
 
-    let tools = Runtimes {
-        required: plan.required.clone(),
-        installs: plan.installs.clone(),
-        installed: Vec::new(),
-    };
-    if tools.required.is_empty() && tools.installs.is_empty() && !plan.other_computer.is_empty() {
-        writeln!(out, "\nTools")?;
+    match &plan.setup {
+        Some(setup) if setup.is_empty() => {}
+        Some(setup) => setup_plan(out, setup)?,
+        None => runtimes(
+            out,
+            &Runtimes {
+                required: plan.required.clone(),
+                installs: plan.installs.clone(),
+                ..Runtimes::default()
+            },
+        )?,
     }
-    runtimes(out, &tools)?;
-    for i in &plan.other_computer {
-        let version = name(&i.version);
+    missing(out, &plan.missing_programs)?;
+    warnings(out, &plan.warnings)
+}
+
+/// What is downloaded and installed to make the project run.
+pub fn setup_plan(out: &mut impl Write, plan: &SetupPlan) -> io::Result<()> {
+    writeln!(out, "\nTo make it run here (needs the internet)")?;
+    for tool in &plan.tools {
         writeln!(
             out,
-            "  {}  {version} on the other computer",
-            label(i.runtime)
+            "  download  {} from {}, only for {APP_NAME} projects",
+            tool_name(tool),
+            tool.server()
         )?;
     }
-    if !plan.missing_programs.is_empty() {
-        let missing = plan.missing_programs.join(", ");
-        writeln!(out, "  Not found on this computer: {}", name(&missing))?;
+    for step in &plan.steps {
+        writeln!(out, "  install   {}", describe_step(step))?;
     }
-    warnings(out, &plan.warnings)
+    writeln!(
+        out,
+        "  Packages can run their own code while they are installed, as on the other computer."
+    )
+}
+
+fn tool_name(tool: &Tool) -> String {
+    match tool.version() {
+        Some(version) => format!("{} {version}", tool.name()),
+        None => tool.name().to_owned(),
+    }
+}
+
+fn describe_step(step: &SetupStep) -> String {
+    let place = name(&step.creates);
+    match &step.work {
+        Work::Node(install) => format!("{place}, with '{}'", install.command.join(" ")),
+        Work::Python {
+            python,
+            environment,
+            files,
+            ..
+        } => {
+            let python = python.as_deref().unwrap_or("");
+            let packages = match environment {
+                Some(e) if !e.packages.is_empty() => {
+                    plural(e.packages.len() as u64, "package", "packages")
+                }
+                _ => {
+                    let files: Vec<&str> = files.iter().map(|f| f.source.as_str()).collect();
+                    match files.as_slice() {
+                        [] => "no packages".into(),
+                        files => format!("the packages in {}", name(&files.join(", "))),
+                    }
+                }
+            };
+            format!("{place}, with Python {python} and {packages}").replace("  ", " ")
+        }
+    }
+}
+
+pub fn action(action: &Action<'_>) -> String {
+    match action {
+        Action::Get(tool) => format!("Downloading {}...", tool_name(tool)),
+        Action::Install(step) => format!("Installing {}...", describe_step(step)),
+    }
+}
+
+/// Programs that only the user can install.
+pub fn missing(out: &mut impl Write, programs: &[String]) -> io::Result<()> {
+    if programs.is_empty() {
+        return Ok(());
+    }
+    let programs = name(&programs.join(", "));
+    writeln!(
+        out,
+        "\nNot found here, so install these yourself if you need them: {programs}"
+    )
+}
+
+pub fn failures(out: &mut impl Write, failures: &[Failure]) -> io::Result<()> {
+    writeln!(out, "\nThe project is in place, but this did not work:")?;
+    for failure in failures {
+        let reason = name(&failure.reason.to_string());
+        writeln!(out, "  {}: {reason}", name(&failure.what))?;
+    }
+    writeln!(
+        out,
+        "\nTo try again, run '{APP_NAME} setup' in the project folder."
+    )
+}
+
+pub fn how_to_start(out: &mut impl Write, plan: &SetupPlan) -> io::Result<()> {
+    if !plan.needs_run() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "\nStart it as on the other computer, with '{APP_NAME} run' in front. For example:"
+    )?;
+    let example = if plan.uses_node() {
+        "npm run dev"
+    } else {
+        "python app.py"
+    };
+    writeln!(out, "  {APP_NAME} run {example}")?;
+    writeln!(
+        out,
+        "Or run '{APP_NAME} run' alone, for a shell in which everything works as usual."
+    )
 }
 
 pub fn stage(stage: Stage) -> &'static str {
@@ -240,9 +339,9 @@ pub fn stage(stage: Stage) -> &'static str {
 
 /// What to do after an unpack.
 pub fn unpacked(out: &mut impl Write, plan: &UnpackPlan, id: &str) -> io::Result<()> {
-    writeln!(out, "\nDone. Everything is in:")?;
+    writeln!(out, "\nThe project is in:")?;
     writeln!(out, "  {}", name(&plan.target.to_string_lossy()))?;
-    if !plan.installs.is_empty() {
+    if !plan.installs.is_empty() && plan.setup.is_none() {
         writeln!(out, "\nInstall what the project needs. Run in that folder:")?;
         for install in &plan.installs {
             let folder = match install.folder.as_str() {
@@ -258,6 +357,12 @@ pub fn unpacked(out: &mut impl Write, plan: &UnpackPlan, id: &str) -> io::Result
             let command = match chat.agent {
                 AgentKind::ClaudeCode => "claude --resume",
                 AgentKind::Codex => "codex resume",
+            };
+            // So that it also finds the tools of the project.
+            let setup = plan.setup.as_ref();
+            let command = match setup.is_some_and(SetupPlan::needs_run) {
+                true => format!("{APP_NAME} run {command}"),
+                false => command.to_owned(),
             };
             let folder = match chat.folder.as_str() {
                 "" => String::new(),
@@ -326,6 +431,17 @@ pub fn scan(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
         if report.libraries.len() > SHOWN {
             writeln!(out, "  and {} more", report.libraries.len() - SHOWN)?;
         }
+    }
+    if !report.environments.is_empty() {
+        writeln!(
+            out,
+            "\nPython environments, made again on the other computer"
+        )?;
+    }
+    for environment in report.environments.iter().take(SHOWN) {
+        let packages = plural(environment.packages.len() as u64, "package", "packages");
+        let (path, python) = (name(&environment.path), &environment.python);
+        writeln!(out, "  {path}  Python {python}, {packages}")?;
     }
     if !report.empty_folders.is_empty() {
         let folders = report.empty_folders.len() as u64;

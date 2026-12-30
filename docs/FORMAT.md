@@ -70,10 +70,11 @@ Chats are stored exactly as they were. Paths in them are changed when unpacking.
 | `git.refs` | With `full`: every branch and tag, as `name` and `id` |
 | `agents[]` | `agent` is `claude-code` or `codex` |
 | `agents[].sessions[]` | `id`, `folder` in the project, and `entries`, the chat itself first |
-| `runtimes` | `required` and `installed` versions, and `installs`, the commands to suggest |
+| `runtimes` | `required` and `installed` versions, `installs`, the commands to run, `managers` with their versions, and `programs`, other tools that are needed |
 | `libraries[]` | `path` of a library folder, and its `links` |
 | `libraries[].links[]` | `path` in the library folder, and `target`, relative to the folder of the link |
 | `folders` | Empty folders in the project |
+| `environments[]` | Python environments: `path`, `python` version, `packages` with `name` and `version`, `own`, folders in the project that are installed in place, and `others`, names of packages from elsewhere |
 | `entries[]` | `path`, `kind`, `size`, `sha256`, and if needed `executable` and `modified` |
 
 Unknown fields are ignored. Unknown kinds and unknown chat tools are refused.
@@ -100,6 +101,13 @@ invisible characters that some systems ignore. A file may not also be the folder
 - A link target is any number of `..` followed by names. It has to lead to a place in the project
   that follows the rules for names, so also not into `.git`.
 - The name of a link is not used by a file, and nothing is below it.
+
+## Rules for tools and environments
+
+- Install commands, managers, and programs are from a fixed list in the program.
+- Versions of tools are three numbers. Package names and versions only have ASCII letters, digits,
+  and `. - _`, and versions also `!`.
+- Nothing in the bundle is at the place of an environment, below it, or above it as a file.
 
 ## Limits
 

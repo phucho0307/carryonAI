@@ -298,6 +298,7 @@ impl PackPlan {
             },
             agents,
             runtimes: self.report.runtimes.clone(),
+            environments: self.report.environments.clone(),
             libraries,
             folders,
             entries,

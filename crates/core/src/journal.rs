@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::fsutil::{create_private_file, look, remove_all, walk};
+use crate::fsutil::{create_private_dir, create_private_file, look, remove_all, walk};
 use crate::git::Git;
 use crate::hash::hash_file;
 use crate::manifest::GitRef;
@@ -56,6 +56,7 @@ pub(crate) enum Step {
     },
     WriteFile(WriteFile),
     SwapLibrary(SwapLibrary),
+    InstallFolder(InstallFolder),
     /// Used for a compressed chat that is replaced by a plain one.
     RemoveFile {
         base: PathBuf,
@@ -103,6 +104,16 @@ pub(crate) struct SwapLibrary {
     pub number: usize,
     /// There was one before.
     pub replaces: bool,
+}
+
+/// A folder that a package manager fills. What was there before is moved away
+/// first, because the package manager would delete it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct InstallFolder {
+    pub path: PathBuf,
+    /// Where the old one is kept, in a folder for this unpack in the Git
+    /// folder. `None` when there was nothing.
+    pub old: Option<PathBuf>,
 }
 
 /// A copy of a file, in the folder of the unpack.
@@ -190,7 +201,7 @@ impl Journal {
         for step in &self.steps {
             match step {
                 // Like all installed packages, libraries do not count.
-                Step::CreateDir { .. } | Step::SwapLibrary(_) => {}
+                Step::CreateDir { .. } | Step::SwapLibrary(_) | Step::InstallFolder(_) => {}
                 Step::WriteFile(write) => {
                     let known = [Some(&write.after), write.before.as_ref().map(|b| &b.sha256)];
                     let now = hash_at(&write.base, &write.place)?;
@@ -218,7 +229,7 @@ impl Journal {
                         continue;
                     };
                     if path.join(".git").is_dir() {
-                        out.extend(contents.edited(path, dir)?);
+                        out.extend(contents.edited(path, &self.installed(path), dir)?);
                     } else {
                         out.push(path.display().to_string());
                     }
@@ -249,11 +260,86 @@ impl Journal {
     /// Deletes backups that are not in the folder of the unpack.
     pub fn forget(&self) {
         for step in &self.steps {
-            if let Step::SwapLibrary(swap) = step {
-                let _ = remove_all(&swap.work);
-                swap.clean();
+            match step {
+                Step::SwapLibrary(swap) => {
+                    let _ = remove_all(&swap.work);
+                    swap.clean();
+                }
+                Step::InstallFolder(InstallFolder { old: Some(old), .. }) => {
+                    let _ = remove_all(old);
+                    clean_parents(old);
+                }
+                _ => {}
             }
         }
+    }
+
+    /// The folders in a project that package managers filled.
+    fn installed(&self, root: &Path) -> Vec<String> {
+        let paths = self.steps.iter().filter_map(|s| match s {
+            Step::InstallFolder(install) => install.path.strip_prefix(root).ok(),
+            _ => None,
+        });
+        paths
+            .filter_map(|p| Some(p.to_str()?.replace('\\', "/")))
+            .collect()
+    }
+
+    /// What an installation changed next to its folders, such as Git settings
+    /// or generated files, is not work of the user. `before` lists what was
+    /// different already.
+    pub fn accept(&mut self, before: &[String], dir: &Path) -> Result<()> {
+        let mut accepted = Vec::new();
+        for step in &self.steps {
+            if let Step::CreateProject {
+                path,
+                contents: Some(contents),
+                ..
+            } = step
+            {
+                let git = Git::at(path);
+                for name in contents.edited(path, &self.installed(path), dir)? {
+                    let is_ignored = || -> Result<bool> {
+                        let args = ["check-ignore", "-q", "--", &name];
+                        Ok(name.starts_with(".git/") || git.run(&args)?.status.success())
+                    };
+                    if !before.contains(&name)
+                        && let Ok(Some(hash)) = hash_at(path, &name)
+                        && is_ignored()?
+                    {
+                        accepted.push((name, hash));
+                    }
+                }
+            }
+        }
+        for step in &mut self.steps {
+            if let Step::CreateProject {
+                contents: Some(contents),
+                ..
+            } = step
+            {
+                let is_new = |name: &String| accepted.iter().any(|(n, _)| n == name);
+                contents.files.retain(|(name, _)| !is_new(name));
+                contents.files.append(&mut accepted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything that is different from what the unpack made.
+    pub fn differences(&self, dir: &Path) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for step in &self.steps {
+            if let Step::CreateProject {
+                path,
+                contents: Some(contents),
+                ..
+            } = step
+            {
+                out.extend(contents.edited(path, &self.installed(path), dir)?);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -264,6 +350,7 @@ impl Step {
             Self::CreateDir { path, private } => create_dir(path, *private),
             Self::WriteFile(write) => write.run(dir, id, true),
             Self::SwapLibrary(swap) => swap.run(),
+            Self::InstallFolder(install) => install.run(),
             Self::RemoveFile {
                 base,
                 place,
@@ -313,6 +400,7 @@ impl Step {
                 _ => Ok(()),
             },
             Self::SwapLibrary(swap) => swap.revert(),
+            Self::InstallFolder(install) => install.revert(),
             Self::WriteFile(write) => {
                 let path = write.base.join(&write.place);
                 remove_all(&temporary(&path, id))?;
@@ -345,7 +433,7 @@ impl Step {
             } => {
                 if contents.is_some() && is_moved(staging, path) {
                     // One step, so that no half of a project can be left.
-                    crate::fsutil::create_private_dir(staging)?;
+                    create_private_dir(staging)?;
                     let project = staging.join(PROJECT);
                     fs::rename(path, &project).map_err(Error::io("delete", path))?;
                 }
@@ -412,6 +500,44 @@ impl SwapLibrary {
         let _ = fs::remove_dir(&self.work);
         let _ = self.work.parent().map(fs::remove_dir);
     }
+}
+
+impl InstallFolder {
+    /// Makes room. The old folder can be gone already, after a try that failed.
+    fn run(&self) -> Result<()> {
+        match &self.old {
+            Some(old) if old.symlink_metadata().is_err() => {
+                if let Some(work) = old.parent() {
+                    create_private_dir(work)?;
+                }
+                move_folder(&self.path, old)
+            }
+            _ => remove_all(&self.path),
+        }
+    }
+
+    fn revert(&self) -> Result<()> {
+        match &self.old {
+            // Nothing happened yet.
+            Some(old) if old.symlink_metadata().is_err() => {}
+            Some(old) => {
+                remove_all(&self.path)?;
+                move_folder(old, &self.path)?;
+            }
+            None => remove_all(&self.path)?,
+        }
+        if let Some(old) = &self.old {
+            clean_parents(old);
+        }
+        Ok(())
+    }
+}
+
+/// Deletes the folders in the Git folder when they are empty.
+fn clean_parents(old: &Path) {
+    let work = old.parent();
+    let _ = work.map(fs::remove_dir);
+    let _ = work.and_then(Path::parent).map(fs::remove_dir);
 }
 
 fn move_folder(from: &Path, to: &Path) -> Result<()> {
@@ -652,7 +778,7 @@ impl Contents {
     }
 
     /// Lists everything that would be lost if the project was deleted.
-    fn edited(&self, root: &Path, scratch: &Path) -> Result<Vec<String>> {
+    fn edited(&self, root: &Path, installed: &[String], scratch: &Path) -> Result<Vec<String>> {
         let git = Git::at(root);
         let mut out = Vec::new();
         let commit = git.optional(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
@@ -684,7 +810,7 @@ impl Contents {
             known.insert(path.clone());
         }
         let found = walk(root, |_, name| {
-            if self.libraries.iter().any(|l| l == name) {
+            if self.libraries.iter().chain(installed).any(|l| l == name) {
                 return false;
             }
             let name = name.rsplit('/').next().unwrap_or_default();

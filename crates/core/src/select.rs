@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use globset::{GlobBuilder, GlobMatcher};
 
 use crate::agent::AgentRoots;
-use crate::entry_path;
+use crate::entry_path::{self, collision_key};
 use crate::envfiles::{self, ProjectFile, is_env_name};
 use crate::project::{Project, canonical};
 use crate::warning::{Warning, WarningCode, list};
@@ -147,13 +147,13 @@ impl Filter {
 }
 
 pub(crate) fn is_local_settings(path: &str) -> bool {
-    let path = path.to_lowercase();
+    let path = collision_key(path);
     path == format!(".claude/{LOCAL_SETTINGS}")
         || path.ends_with(&format!("/.claude/{LOCAL_SETTINGS}"))
 }
 
 pub(crate) fn is_login_name(path: &str) -> bool {
-    let path = format!("/{}", path.to_lowercase());
+    let path = format!("/{}", collision_key(path));
     path.ends_with("/.credentials.json")
         || path.ends_with("/.codex/auth.json")
         || path.ends_with("/.claude.json")

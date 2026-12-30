@@ -1,0 +1,93 @@
+# The `.carryon` file format, version 1
+
+A `.carryon` file is a [tar](https://www.gnu.org/software/tar/manual/html_node/Standard.html)
+archive, compressed with [zstd](https://datatracker.ietf.org/doc/html/rfc8878), and encrypted with
+[age](https://age-encryption.org/v1) and a passphrase:
+
+```
+age( zstd( tar( manifest.json, file, file, ... ) ) )
+```
+
+You can open one without this tool. Do that in a private folder, because everything in it is
+readable afterwards:
+
+```sh
+age --decrypt project.carryon | zstd -d | tar -x
+```
+
+## Encryption
+
+- age with one `scrypt` recipient. Files are written with a work factor of 18. Up to 20 is
+  accepted, which needs 1 GiB of memory.
+- Not hidden: that it is an age file with a passphrase, and its approximate size.
+
+## Compression
+
+- One zstd frame, with a window of at most 128 MiB. Nothing may follow it.
+
+## Archive
+
+- `manifest.json` comes first. All other files follow in the order of its `entries`.
+- Only regular files, and the GNU extension for long names. Everything else is refused, such as
+  folders, links, devices, sparse files, and PAX headers. Owners, times, and permissions in the
+  headers are ignored.
+- After the last file only zero bytes may follow.
+
+| Path | Kind | Contents |
+|---|---|---|
+| `git/commits.bundle` | `git-bundle` | Commits, made by `git bundle create` |
+| `git/staged.patch` | `staged-patch` | `git diff --cached --binary --full-index` |
+| `git/unstaged.patch` | `unstaged-patch` | `git diff --binary --full-index` |
+| `files/<path>` | `untracked` | Files that Git neither tracks nor ignores |
+| `env/<path>` | `env` | `.env` and `.env.*` files that Git does not track |
+| `include/<path>` | `included` | Ignored files chosen with `--include` |
+| `agents/claude-code/sessions/<id>.jsonl` | `session` | A chat |
+| `agents/claude-code/sessions/<id>/subagents/…`, `…/tool-results/…` | `session` | Files that belong to a chat |
+| `agents/claude-code/sidechains/<id>/agent-….jsonl` | `session` | Subagent chats that are stored next to the chat |
+| `agents/claude-code/memory/<path>` | `memory` | Memory files |
+| `agents/codex/<place in the Codex folder>` | `session` | A chat, never compressed by itself |
+
+Chats are stored exactly as they were. Paths in them are changed when unpacking.
+
+## Manifest
+
+| Field | Meaning |
+|---|---|
+| `format_version` | `1`. A higher number is refused before anything else is read |
+| `tool_version`, `created_at` | Who made it, and when |
+| `source.os` | `linux`, `macos`, or `windows` |
+| `source.path_style` | `unix` or `windows` |
+| `source.project_name`, `source.project_path` | The project folder on the first computer |
+| `git.head` | The current commit, or `null` without commits |
+| `git.branch` | The current branch, or `null` |
+| `git.remote` | `name` and `url`, never with a password. For https also without a user name |
+| `git.commits` | `none`, `unpushed`, or `full` |
+| `git.requires` | Commits that the target must have before the packed ones fit |
+| `git.roots` | The first commits, to recognize the same project |
+| `git.newest` | The newest packed commits, at most 500 |
+| `git.refs` | With `full`: every branch and tag, as `name` and `id` |
+| `agents[]` | `agent` is `claude-code` or `codex` |
+| `agents[].sessions[]` | `id`, `folder` in the project, and `entries`, the chat itself first |
+| `runtimes` | `required` and `installed` versions, and `installs`, the commands to suggest |
+| `entries[]` | `path`, `kind`, `size`, `sha256`, and if needed `executable` and `modified` |
+
+Unknown fields are ignored. Unknown kinds and unknown chat tools are refused.
+
+## Rules for names
+
+Names are checked when packing and when unpacking. A name is refused when it
+
+- is not relative, or has an empty part, `.`, or `..`
+- has a control character or one of `\ : * ? " < > |`
+- ends with a dot or a space, or is reserved on Windows, such as `NUL` or `com1.txt`
+- is in a `.git` folder, also with a spelling that only some systems treat as `.git`
+- looks like a Windows short name, such as `CLAUDE~1`
+- is longer than 4096 bytes, or has a part longer than 255 bytes
+
+Two names may not be the same after ignoring letter case, the way accents are stored, and
+invisible characters that some systems ignore. A file may not also be the folder of another one.
+
+## Limits
+
+At most 200,000 files and 10 GiB before compression, unless the user allows more. The manifest
+may have at most 128 MiB. A single line of a chat may have at most 256 MiB.

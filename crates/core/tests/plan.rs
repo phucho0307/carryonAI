@@ -314,6 +314,25 @@ fn warns_about_files_that_can_run_commands() {
 }
 
 #[test]
+fn disguised_settings_are_not_brought_over() {
+    let (one, two) = labs();
+    let target = two.clone_of(&one);
+    one.write("a.txt", "x");
+    // Old macOS disks ignore this character, and most systems ignore case.
+    for name in [
+        ".cl\u{200c}aude/settings.local.json",
+        ".Claude/Settings.Local.json",
+    ] {
+        let mut forge = Forge::from(&one.pack());
+        forge.add(&format!("files/{name}"), "untracked", b"{}");
+        forge.save(&two.bundle());
+        let plan = two.plan(&target).unwrap();
+        assert_eq!(codes(&plan.warnings), [WarningCode::LocalSettingsSkipped]);
+        assert!(plan.files.iter().all(|f| f.path == "a.txt"));
+    }
+}
+
+#[test]
 fn refuses_to_change_the_settings_of_chat_tools() {
     let (one, two) = labs();
     let target = two.clone_of(&one);

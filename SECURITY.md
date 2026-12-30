@@ -1,0 +1,56 @@
+# Security
+
+## Report a problem
+
+Please do not open a public issue. Use **Security → Report a vulnerability** on the GitHub page of
+this project. Never attach a real `.carryon` file, chat, or env file.
+
+## What a `.carryon` file holds
+
+Your chats, your unfinished code, and the values in your `.env` files. Chats often contain
+passwords and keys that were pasted or printed in them. Treat the file like a list of your
+passwords:
+
+- Send the passphrase another way than the file, for example by reading it out.
+- Delete the file when you no longer need it. If it was in a cloud folder, delete it there too.
+- Anyone with the file can try passphrases for as long as they like. The generated one is far too
+  strong for that. A short or common one of your own may not be.
+
+## What it protects against
+
+| Risk | What `carryon` does |
+|---|---|
+| Someone finds the file | It is encrypted with [age](https://age-encryption.org) and a passphrase. There is no encryption code of our own |
+| The file was changed on the way | It does not open |
+| The sender or their computer is not trustworthy | Everything in the file is checked again after it is decrypted. See below |
+| Something goes wrong halfway | Everything is put back. After a crash, `carryon undo` does it |
+| Others use the same computer | On Linux and macOS, the file, env files, chats, and backups can only be read by you. On Windows this depends on the folder |
+
+A file is refused when it has names that lead out of the project, links, devices, repeated names,
+names that are the same on some systems, hidden data, contents that do not match its list, too much
+data, Git addresses that could run a command, chat logins, or install commands that `carryon` does
+not know. The full list is in [docs/FORMAT.md](docs/FORMAT.md).
+
+`carryon` also
+
+- writes nothing from the file to disk before you agree
+- never writes through links in your project or your chat folders
+- never moves Claude or Codex logins, Git hooks, or Git settings
+- never runs anything from the project, and never runs install commands, only shows them
+- does not use the network, except for `git clone` of the address that it showed you
+- never prints chat contents or env values
+
+## What it does not protect against
+
+- **The code itself.** A project from someone else can hold harmful code, like any download. Look
+  at it before you run it, install its packages, or open it in an editor.
+- **Files that make other programs run commands**, such as `.vscode/tasks.json` or
+  `.claude/settings.json`. You get a warning for well-known ones that are new. Ones that are part
+  of the Git history are not listed.
+- **Chats and memory files can influence the AI.** A chat from someone else can contain
+  instructions for it. Only continue chats that you trust.
+- **Other programs on your computer** that run as you can read everything you can.
+- **Backups.** The last 3 unpacks can be undone. For that, replaced env files and chats are kept in
+  a private folder, not encrypted. [docs/DECISIONS.md](docs/DECISIONS.md) says where. You can
+  delete that folder at any time when no unpack is running.
+- **Traces on the disk.** Deleted files can sometimes be recovered. Use full disk encryption.

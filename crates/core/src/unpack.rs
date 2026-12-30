@@ -1070,7 +1070,7 @@ fn copy_id(id: &str, hash: &[u8; 32]) -> String {
 
 /// Well-known files that editors, shells, and chat tools act on.
 fn can_run_commands(path: &str) -> bool {
-    let path = format!("/{}", path.to_lowercase());
+    let path = format!("/{}", collision_key(path));
     [
         "/.claude/settings.json",
         "/.claude/settings.local.json",

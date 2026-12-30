@@ -16,6 +16,8 @@ pub enum PathProblem {
     Ending,
     #[error("is a reserved name on Windows")]
     Reserved,
+    #[error("looks like a Windows short name, which can stand for another file")]
+    ShortName,
     #[error("is inside a .git folder")]
     GitFolder,
 }
@@ -50,14 +52,19 @@ pub fn check(path: &str) -> Result<(), PathProblem> {
         if is_git_folder(part) {
             return Err(PathProblem::GitFolder);
         }
+        if is_short_name(part) {
+            return Err(PathProblem::ShortName);
+        }
     }
     Ok(())
 }
 
 /// Two paths with the same key are the same file on some systems, which ignore
-/// letter case or the way accents are stored.
+/// letter case, the way accents are stored, or some invisible characters.
 pub fn collision_key(path: &str) -> String {
-    path.nfc()
+    path.chars()
+        .filter(|c| !is_ignored_on_macos(*c))
+        .nfc()
         .collect::<String>()
         .to_lowercase()
         .nfc()
@@ -85,11 +92,22 @@ fn is_reserved(part: &str) -> bool {
     })
 }
 
+fn is_ignored_on_macos(c: char) -> bool {
+    matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+}
+
 /// Also catches the names that macOS and Windows treat as `.git`.
 fn is_git_folder(part: &str) -> bool {
-    let ignored_on_macos = |c: char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
-    let part: String = part.chars().filter(|c| !ignored_on_macos(*c)).collect();
-    part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case("git~1")
+    matches!(collision_key(part).as_str(), ".git" | "git~1")
+}
+
+/// Windows gives files a second name, such as `CLAUDE~1` for `.claude`.
+fn is_short_name(part: &str) -> bool {
+    let (stem, extension) = part.split_once('.').unwrap_or((part, ""));
+    let number = stem.rsplit_once('~').map(|(_, number)| number);
+    stem.chars().count() <= 8
+        && extension.chars().count() <= 3
+        && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -108,6 +126,9 @@ mod tests {
             "files/console.log",
             "files/com10",
             "files/a..b",
+            "files/notes~",
+            "files/~$letter.docx",
+            "files/a long name~1.txt",
         ] {
             assert_eq!(check(path), Ok(()), "{path}");
         }
@@ -140,6 +161,8 @@ mod tests {
             ("files/.GIT/config", P::GitFolder),
             ("files/GIT~1/config", P::GitFolder),
             ("files/.g\u{200c}it/config", P::GitFolder),
+            ("files/CLAUDE~1/x", P::ShortName),
+            ("files/settin~1.jso", P::ShortName),
         ] {
             assert_eq!(check(path), Err(problem), "{path:?}");
         }
@@ -150,6 +173,7 @@ mod tests {
     #[test]
     fn finds_names_that_are_the_same_file_elsewhere() {
         assert_eq!(collision_key("A/É"), collision_key("a/e\u{301}"));
+        assert_eq!(collision_key("a\u{feff}b"), collision_key("AB"));
         assert_ne!(collision_key("a/b"), collision_key("a/c"));
     }
 }

@@ -99,7 +99,7 @@ fn code(lab: &Lab, repo: &Path) -> Vec<String> {
 /// Files of the project with their permissions, without Git's own.
 fn files(lab: &Lab, repo: &Path) -> BTreeMap<String, String> {
     let start = repo.strip_prefix(&lab.base).unwrap().to_str().unwrap();
-    let start = format!("{start}/");
+    let start = format!("{}/", start.replace('\\', "/"));
     lab.view(&[])
         .into_iter()
         .filter_map(|(name, text)| Some((name.strip_prefix(&start)?.to_owned(), text)))
@@ -181,7 +181,7 @@ fn moves_everything_to_a_new_folder_and_back() {
     let two = Lab::new();
     send(&one, &two);
     let before = two.view(&[]);
-    let target = two.base.join("some/new place/app");
+    let target = two.base.join("some").join("new place").join("app");
     unpack(&two, &target).unwrap();
     assert_arrived(&one, &two, &target);
     let refs = |lab: &Lab, dir: &Path| lab.git_in(dir, &["for-each-ref"]);

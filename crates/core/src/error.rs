@@ -36,6 +36,33 @@ pub enum Error {
     GitOutput(&'static str),
     #[error("a {0} is in progress. Finish or abort it first")]
     OperationInProgress(GitOperation),
+    #[error("these files have unresolved conflicts: {0}. Resolve them first")]
+    UnmergedFiles(String),
+    #[error(
+        "this is a shallow clone, so part of the history is missing here. \
+         Run 'git fetch --unshallow' first"
+    )]
+    ShallowRepository,
+    #[error("'{0}' is not a valid file pattern")]
+    InvalidPattern(String),
+    #[error("the project changed after the list was made. Run the command again")]
+    ChangedSincePlan,
+    #[error("{} changed while it was being packed. Run the command again", .0.display())]
+    ChangedWhilePacking(PathBuf),
+    #[error("{} already exists", .0.display())]
+    OutputExists(PathBuf),
+    #[error("the file name '{0}' does not work on every system")]
+    InvalidEntryName(String),
+    #[error("there are {found} files to pack, but the limit is {limit}")]
+    TooManyEntries { found: usize, limit: usize },
+    #[error("there are {found} bytes to pack, but the limit is {limit}")]
+    TooLarge { found: u64, limit: u64 },
+    #[error("a passphrase needs at least {0} characters")]
+    PassphraseTooShort(usize),
+    #[error("this computer could not provide secure random numbers")]
+    NoRandomness,
+    #[error("could not write the bundle")]
+    WriteBundle(#[source] io::Error),
 }
 
 impl Error {

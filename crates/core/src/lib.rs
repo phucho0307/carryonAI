@@ -5,16 +5,21 @@
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 pub mod agent;
+pub mod entry_path;
 pub mod envfiles;
 pub mod error;
 mod fsutil;
 pub mod git;
 mod jsonl;
+pub mod manifest;
+pub mod pack;
+pub mod passphrase;
 pub mod paths;
 pub mod project;
 pub mod remote;
 pub mod runtime;
 pub mod scan;
+mod select;
 pub mod warning;
 
 pub use error::{Error, Result};

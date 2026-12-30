@@ -24,6 +24,10 @@ pub enum WarningCode {
     SessionOtherWorktree,
     SessionFilesSkipped,
     MemorySkipped,
+    ChatsMayHoldSecrets,
+    LoginSkipped,
+    LocalSettingsSkipped,
+    PatternMatchedNothing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

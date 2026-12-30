@@ -1,7 +1,9 @@
 use std::io::{self, Write};
 
 use carryon_core::agent::{Discovery, Session};
+use carryon_core::envfiles::ProjectFile;
 use carryon_core::git::GitState;
+use carryon_core::pack::{PackPlan, PackReport};
 use carryon_core::runtime::{Runtime, Runtimes};
 use carryon_core::scan::ScanReport;
 use carryon_core::warning::Warning;
@@ -47,30 +49,61 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// What a pack will hold.
+pub fn plan(out: &mut impl Write, plan: &PackPlan) -> io::Result<()> {
+    list(out, &plan.report, plan.includes_full_history())
+}
+
+pub fn packed(out: &mut impl Write, report: &PackReport) -> io::Result<()> {
+    let path = name(&report.path.to_string_lossy());
+    writeln!(out, "\nCreated {path} ({})", size(report.size))?;
+    if report.inside_project {
+        writeln!(
+            out,
+            "It is inside the project, so take care not to commit it."
+        )?;
+    }
+    Ok(())
+}
+
 pub fn scan(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
+    list(out, report, false)
+}
+
+fn list(out: &mut impl Write, report: &ScanReport, full_history: bool) -> io::Result<()> {
     writeln!(out, "Project  {}", name(&report.project.name))?;
     let root = report.project.root.to_string_lossy();
     writeln!(out, "         {}", name(&root))?;
     if let Some(state) = &report.git {
-        git(out, state)?;
+        git(out, state, full_history)?;
     }
+    files(out, "New files", &report.untracked_files)?;
     for found in &report.agents {
         agent(out, found)?;
     }
-    writeln!(out, "\nEnv files (values are never shown)")?;
-    if report.env_files.is_empty() {
-        writeln!(out, "  none")?;
-    }
-    for file in &report.env_files {
-        writeln!(out, "  {}  {}", name(&file.path), size(file.size))?;
-    }
+    files(out, "Env files (values are never shown)", &report.env_files)?;
+    files(out, "Files you asked for", &report.included_files)?;
     runtimes(out, &report.runtimes)?;
     let total = size(report.estimated_size);
     writeln!(out, "\nEstimated size  {total} before compression")?;
     warnings(out, &report.warnings)
 }
 
-fn git(out: &mut impl Write, state: &GitState) -> io::Result<()> {
+fn files(out: &mut impl Write, title: &str, files: &[ProjectFile]) -> io::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "\n{title}")?;
+    for file in files.iter().take(SHOWN) {
+        writeln!(out, "  {}  {}", name(&file.path), size(file.size))?;
+    }
+    if files.len() > SHOWN {
+        writeln!(out, "  and {} more", files.len() - SHOWN)?;
+    }
+    Ok(())
+}
+
+fn git(out: &mut impl Write, state: &GitState, full_history: bool) -> io::Result<()> {
     writeln!(out, "\nCode")?;
     match (&state.branch, &state.head) {
         (Some(branch), Some(head)) => {
@@ -86,6 +119,9 @@ fn git(out: &mut impl Write, state: &GitState) -> io::Result<()> {
             let commits = plural(state.unpushed_commits, "commit", "commits");
             let since = format!("since the last fetch of {}", name(&remote.name));
             writeln!(out, "  Unpushed   {commits} ({since})")?;
+            if full_history {
+                writeln!(out, "  History    every branch and tag")?;
+            }
         }
         None => {
             let commits = plural(state.unpushed_commits, "commit", "commits");
@@ -93,16 +129,9 @@ fn git(out: &mut impl Write, state: &GitState) -> io::Result<()> {
             writeln!(out, "  History    {commits}")?;
         }
     }
-    for (label, files) in [
-        ("Staged   ", &state.staged),
-        ("Unstaged ", &state.unstaged),
-        ("Untracked", &state.untracked),
-    ] {
-        writeln!(
-            out,
-            "  {label}  {}",
-            plural(files.len() as u64, "file", "files")
-        )?;
+    for (label, files) in [("Staged   ", &state.staged), ("Unstaged ", &state.unstaged)] {
+        let files = plural(files.len() as u64, "file", "files");
+        writeln!(out, "  {label}  {files}")?;
     }
     Ok(())
 }

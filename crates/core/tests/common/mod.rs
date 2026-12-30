@@ -2,12 +2,16 @@
 //! the real home folder.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use carryon_core::agent::AgentRoots;
+use carryon_core::pack::{self, Limits, PackOptions};
+use carryon_core::passphrase::Passphrase;
 use carryon_core::paths::encode_project_path;
 use carryon_core::scan::{ScanOptions, ScanReport, scan};
 use carryon_core::warning::{Warning, WarningCode};
@@ -15,6 +19,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 pub const CHAT_SECRET: &str = "FAKE-chat-secret-4f1d";
+pub const PASSPHRASE: &str = "FAKE passphrase 7c2a";
 pub const ENV_SECRET: &str = "FAKE-env-secret-9b7e";
 
 pub struct Lab {
@@ -146,11 +151,71 @@ impl Lab {
     }
 
     pub fn scan_at(&self, path: &Path) -> ScanReport {
-        scan(&ScanOptions {
-            path: path.to_path_buf(),
-            agents: self.roots(),
-        })
-        .unwrap()
+        scan(&ScanOptions::new(path, self.roots())).unwrap()
+    }
+
+    pub fn pack_options(&self) -> PackOptions {
+        PackOptions {
+            scan: ScanOptions::new(&self.project, self.roots()),
+            full_history: false,
+            limits: Limits::default(),
+        }
+    }
+
+    pub fn pack(&self) -> Bundle {
+        self.pack_with(&self.pack_options())
+    }
+
+    pub fn pack_with(&self, options: &PackOptions) -> Bundle {
+        let output = self.base.join("out.carryon");
+        let passphrase = Passphrase::from_user(PASSPHRASE.into()).unwrap();
+        let plan = pack::plan(options).unwrap();
+        plan.write(&output, &passphrase, true).unwrap();
+        Bundle::open(&output, PASSPHRASE)
+    }
+}
+
+/// A bundle opened with the libraries alone, to check the file format.
+pub struct Bundle {
+    pub names: Vec<String>,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub modes: BTreeMap<String, u32>,
+    pub manifest: Value,
+}
+
+impl Bundle {
+    pub fn open(path: &Path, passphrase: &str) -> Self {
+        let mut identity = age::scrypt::Identity::new(passphrase.to_owned().into());
+        // Test programs are slower than the released one.
+        identity.set_max_work_factor(20);
+        let file = age::Decryptor::new(File::open(path).unwrap()).unwrap();
+        let file = file.decrypt(std::iter::once(&identity as _)).unwrap();
+        let mut tar = tar::Archive::new(zstd::Decoder::new(file).unwrap());
+        let mut out = Self {
+            names: Vec::new(),
+            files: BTreeMap::new(),
+            modes: BTreeMap::new(),
+            manifest: Value::Null,
+        };
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            assert_eq!(entry.header().entry_type(), tar::EntryType::Regular);
+            let name = entry.path().unwrap().to_str().unwrap().replace('\\', "/");
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            out.modes
+                .insert(name.clone(), entry.header().mode().unwrap());
+            out.files.insert(name.clone(), data);
+            out.names.push(name);
+        }
+        out.manifest = serde_json::from_slice(&out.files["manifest.json"]).unwrap();
+        out
+    }
+
+    /// Names in the bundle that start with `prefix`, without it.
+    pub fn below(&self, prefix: &str) -> Vec<&str> {
+        let names = self.files.keys();
+        names.filter_map(|n| n.strip_prefix(prefix)).collect()
     }
 }
 

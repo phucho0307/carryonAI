@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io;
+use std::fs::File;
+use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -163,6 +164,96 @@ impl Git {
         let out = self.run(args)?;
         let text = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
         Ok((out.status.success() && !text.is_empty()).then_some(text))
+    }
+
+    /// Runs Git with its output going to a nameless temporary file, which
+    /// disappears even when this process is killed.
+    fn to_file(&self, action: &'static str, args: &[&str]) -> Result<File> {
+        let failed = || Error::io("create a file in", std::env::temp_dir());
+        let mut file = tempfile::tempfile().map_err(failed())?;
+        let out = self
+            .command(args)
+            .stdout(file.try_clone().map_err(failed())?)
+            .output()
+            .map_err(Error::io("run git in", &self.root))?;
+        if !out.status.success() {
+            return Err(Error::GitFailed {
+                action,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            });
+        }
+        file.rewind().map_err(failed())?;
+        Ok(file)
+    }
+
+    /// A patch from HEAD to the index, or from the index to the files. The
+    /// options undo user settings that would make it impossible to apply.
+    pub(crate) fn patch(&self, staged: bool) -> Result<File> {
+        let mut args = vec![
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-relative",
+            "--submodule=short",
+            "--ignore-submodules=dirty",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+        ];
+        if staged {
+            args.push("--cached");
+        }
+        self.to_file("save your changes", &args)
+    }
+
+    /// Puts commits into a Git bundle. Returns `None` when there are none.
+    pub(crate) fn bundle(&self, state: &GitState, full: bool) -> Result<Option<CommitBundle>> {
+        let action = "save your commits";
+        if state.head.is_none() {
+            return Ok(None);
+        }
+        let known = state
+            .remote
+            .as_ref()
+            .filter(|_| !full)
+            .map(|r| format!("--remotes={}", r.name));
+        let current = state.branch.as_ref().map(|b| format!("refs/heads/{b}"));
+        let mut range = vec!["HEAD"];
+        match &known {
+            Some(known) => {
+                range.extend(current.as_deref());
+                range.extend(["--not", known]);
+            }
+            // Naming the current branch as well would store it twice.
+            None => range.extend(["--branches", "--tags"]),
+        }
+        let commits = self.text(
+            action,
+            &[&["rev-list", "--boundary"][..], &range[..]].concat(),
+        )?;
+        let (requires, commits): (Vec<&str>, Vec<&str>) =
+            commits.lines().partition(|l| l.starts_with('-'));
+        if commits.is_empty() {
+            return Ok(None);
+        }
+        // The parents of these commits are missing, so a bundle that holds one
+        // of them could not be opened.
+        let shallow = self.text(action, &["rev-parse", "--git-path", "shallow"])?;
+        let shallow = std::fs::read_to_string(self.root.join(shallow)).unwrap_or_default();
+        let shallow: BTreeSet<&str> = shallow.lines().collect();
+        if commits.iter().any(|c| shallow.contains(c)) {
+            return Err(Error::ShallowRepository);
+        }
+        let requires = requires.iter().map(|l| l[1..].to_owned()).collect();
+        let args = [&["bundle", "create", "--quiet", "-"][..], &range[..]].concat();
+        Ok(Some(CommitBundle {
+            file: self.to_file(action, &args)?,
+            requires,
+        }))
     }
 
     fn number(&self, action: &'static str, args: &[&str]) -> Result<u64> {
@@ -489,6 +580,12 @@ impl Git {
         }
         Ok(())
     }
+}
+
+pub(crate) struct CommitBundle {
+    pub file: File,
+    /// Commits the target must already have, from the remote.
+    pub requires: Vec<String>,
 }
 
 #[derive(Default)]

@@ -3,6 +3,7 @@
 mod claude;
 mod codex;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -10,8 +11,9 @@ use std::time::SystemTime;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::entry_path;
 use crate::project::Project;
-use crate::warning::{Warning, WarningCode};
+use crate::warning::{Warning, WarningCode, list};
 use crate::{Error, Result};
 
 pub use claude::ClaudeCodeAdapter;
@@ -90,7 +92,46 @@ impl Discovery {
         self.warnings.push(Warning::new(code, message));
     }
 
+    /// Leaves out files that could not be created on every system.
+    fn drop_bad_names(&mut self) {
+        let mut used = BTreeSet::new();
+        let mut dropped = Vec::new();
+        let mut keep = |file: &AgentFile| {
+            let good = entry_path::check(&file.path).is_ok()
+                && used.insert(entry_path::collision_key(&file.path));
+            if !good {
+                let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+                dropped.push(name.to_owned());
+            }
+            good
+        };
+        self.sessions.retain_mut(|session| {
+            // The first file is the transcript.
+            if !session.files.first().is_some_and(&mut keep) {
+                return false;
+            }
+            let mut first = true;
+            session
+                .files
+                .retain(|f| std::mem::take(&mut first) || keep(f));
+            session.extra_files = session.files.len() - 1;
+            session.size = session.files.iter().map(|f| f.size).sum();
+            true
+        });
+        self.memory.retain(&mut keep);
+        if !dropped.is_empty() {
+            let message = format!(
+                "These {} files are not included, because their names do not work on every \
+                 system: {}.",
+                self.agent,
+                list(&dropped)
+            );
+            self.warn(WarningCode::SessionFilesSkipped, message);
+        }
+    }
+
     fn finish(mut self) -> Self {
+        self.drop_bad_names();
         self.sessions
             .sort_by(|a, b| (b.last_activity, &b.id).cmp(&(a.last_activity, &a.id)));
         let agent = self.agent;

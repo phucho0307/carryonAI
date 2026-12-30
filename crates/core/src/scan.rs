@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::agent::{AgentRoots, Discovery};
-use crate::envfiles::{self, EnvFile, is_env_name};
+use crate::envfiles::{ProjectFile, is_env_name};
 use crate::git::{Git, GitState};
 use crate::project::Project;
 use crate::runtime::{self, Runtimes};
+use crate::select::{Request, select};
 use crate::warning::{Warning, WarningCode, list};
 use crate::{Error, Result};
 
@@ -17,6 +18,24 @@ use crate::{Error, Result};
 pub struct ScanOptions {
     pub path: PathBuf,
     pub agents: AgentRoots,
+    /// Include env files.
+    pub env: bool,
+    /// Include chats.
+    pub sessions: bool,
+    /// Patterns for ignored files to include as well.
+    pub include: Vec<String>,
+}
+
+impl ScanOptions {
+    pub fn new(path: impl Into<PathBuf>, agents: AgentRoots) -> Self {
+        Self {
+            path: path.into(),
+            agents,
+            env: true,
+            sessions: true,
+            include: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -25,8 +44,11 @@ pub struct ScanReport {
     /// `None` when the folder is not in a Git repository.
     pub git: Option<GitState>,
     pub agents: Vec<Discovery>,
+    /// New files that Git neither tracks nor ignores.
+    pub untracked_files: Vec<ProjectFile>,
     /// Names and sizes only.
-    pub env_files: Vec<EnvFile>,
+    pub env_files: Vec<ProjectFile>,
+    pub included_files: Vec<ProjectFile>,
     pub runtimes: Runtimes,
     /// Total before compression.
     pub estimated_size: u64,
@@ -35,55 +57,64 @@ pub struct ScanReport {
 
 pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
     let (project, git) = Project::open(&options.path)?;
-    scan_project(project, git, options)
+    let git = match git {
+        Ok(git) => Ok(git),
+        Err(e @ (Error::NotARepository(_) | Error::BareRepository(_))) => Err(Warning::new(
+            WarningCode::NotARepository,
+            format!("{e}, so it cannot be packed."),
+        )),
+        Err(e) => Err(Warning::new(
+            WarningCode::GitUnavailable,
+            format!("{e}. The project cannot be packed until this is fixed."),
+        )),
+    };
+    match git {
+        Ok(git) => scan_project(project, Some(&git), options),
+        Err(warning) => {
+            let mut report = scan_project(project, None, options)?;
+            report.warnings.insert(0, warning);
+            Ok(report)
+        }
+    }
 }
 
-fn scan_project(project: Project, git: Result<Git>, options: &ScanOptions) -> Result<ScanReport> {
+pub(crate) fn scan_project(
+    project: Project,
+    git: Option<&Git>,
+    options: &ScanOptions,
+) -> Result<ScanReport> {
     let mut warnings = Vec::new();
-    let git = match git {
-        Ok(git) => Some(git),
-        Err(e @ (Error::NotARepository(_) | Error::BareRepository(_))) => {
-            warnings.push(Warning::new(
-                WarningCode::NotARepository,
-                format!("{e}, so it cannot be packed."),
-            ));
-            None
-        }
-        Err(e) => {
-            warnings.push(Warning::new(
-                WarningCode::GitUnavailable,
-                format!("{e}. The project cannot be packed until this is fixed."),
-            ));
-            None
-        }
-    };
-
-    let (state, tracked, worktrees) = match &git {
+    let (state, tracked, worktrees) = match git {
         Some(git) => (Some(git.state()?), git.tracked()?, git.inner_worktrees()?),
         None => (None, BTreeSet::new(), Vec::new()),
     };
 
     let mut agents = Vec::new();
-    for adapter in options.agents.adapters() {
-        let found = adapter.discover(&project, &worktrees)?;
-        warnings.extend(found.warnings.iter().cloned());
-        agents.push(found);
+    if options.sessions {
+        for adapter in options.agents.adapters() {
+            let found = adapter.discover(&project, &worktrees)?;
+            warnings.extend(found.warnings.iter().cloned());
+            agents.push(found);
+        }
     }
 
-    let env = envfiles::find(&project, &tracked)?;
-    if !env.links.is_empty() {
-        warnings.push(Warning::new(
-            WarningCode::FileSkipped,
-            format!(
-                "These env files are links, so they are not included: {}.",
-                list(&env.links)
-            ),
-        ));
-    }
+    let untracked = state.as_ref().map_or(&[][..], |s| &s.untracked);
+    let selected = select(
+        &project,
+        &options.agents,
+        &Request {
+            tracked: &tracked,
+            untracked,
+            env: options.env,
+            include: &options.include,
+        },
+    )?;
+    warnings.extend(selected.warnings);
 
-    let mut known = tracked;
+    let files = [&selected.untracked, &selected.env, &selected.included];
     let mut estimated_size = agents.iter().map(Discovery::size).sum::<u64>()
-        + env.files.iter().map(|f| f.size).sum::<u64>();
+        + files.into_iter().flatten().map(|f| f.size).sum::<u64>();
+    let mut known = tracked;
     if let Some(state) = &state {
         warnings.extend(state.warnings.iter().cloned());
         let changed: BTreeSet<&String> = state.staged.iter().chain(&state.unstaged).collect();
@@ -103,13 +134,9 @@ fn scan_project(project: Project, git: Result<Git>, options: &ScanOptions) -> Re
             ));
         }
         estimated_size += state.commits_size;
-        for path in state.untracked.iter().filter(|p| !is_env_name(p)) {
-            let size = project.root.join(path).symlink_metadata();
-            estimated_size += size.map_or(0, |m| m.len());
-        }
         known.extend(state.untracked.iter().cloned());
     } else {
-        known = env.seen;
+        known = selected.seen;
     }
     let runtimes = runtime::detect(&project, &known);
 
@@ -117,7 +144,9 @@ fn scan_project(project: Project, git: Result<Git>, options: &ScanOptions) -> Re
         project,
         git: state,
         agents,
-        env_files: env.files,
+        untracked_files: selected.untracked,
+        env_files: selected.env,
+        included_files: selected.included,
         runtimes,
         estimated_size,
         warnings,

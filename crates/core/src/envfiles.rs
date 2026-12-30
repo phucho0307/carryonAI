@@ -35,8 +35,9 @@ const SKIPPED_FOLDERS: &[&str] = &[
     "coverage",
 ];
 
+/// A file in the project that is copied as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct EnvFile {
+pub struct ProjectFile {
     /// Location in the project, with `/` separators.
     pub path: String,
     pub size: u64,
@@ -46,11 +47,11 @@ pub struct EnvFile {
 
 #[derive(Debug, Default)]
 pub(crate) struct EnvScan {
-    pub files: Vec<EnvFile>,
-    /// Env files that are links, which are never followed.
+    pub files: Vec<ProjectFile>,
+    /// Untracked links and special files, which are never followed.
     pub links: Vec<String>,
-    /// Every regular file that was seen.
-    pub seen: BTreeSet<String>,
+    /// Every other regular file that was seen.
+    pub others: Vec<ProjectFile>,
 }
 
 pub(crate) fn is_env_name(path: &str) -> bool {
@@ -67,19 +68,23 @@ pub(crate) fn find(project: &Project, tracked: &BTreeSet<String>) -> Result<EnvS
             && !path.join(".git").exists()
             && !path.join("pyvenv.cfg").exists()
     })?;
-    let wanted = |path: &str| is_env_name(path) && !tracked.contains(path);
-    Ok(EnvScan {
-        seen: found.files.iter().map(|f| f.relative.clone()).collect(),
-        files: found
-            .files
-            .into_iter()
-            .filter(|f| wanted(&f.relative))
-            .map(|f| EnvFile {
-                size: f.metadata.len(),
-                path: f.relative,
-                source: f.path,
-            })
-            .collect(),
-        links: found.skipped.into_iter().filter(|p| wanted(p)).collect(),
-    })
+    let mut out = EnvScan::default();
+    for file in found.files {
+        let file = ProjectFile {
+            size: file.metadata.len(),
+            path: file.relative,
+            source: file.path,
+        };
+        if is_env_name(&file.path) && !tracked.contains(&file.path) {
+            out.files.push(file);
+        } else {
+            out.others.push(file);
+        }
+    }
+    out.links = found
+        .skipped
+        .into_iter()
+        .filter(|p| !tracked.contains(p))
+        .collect();
+    Ok(out)
 }

@@ -287,3 +287,49 @@ fn a_failed_clone_changes_nothing() {
     assert!(shown.contains("everything is as it was before"), "{shown}");
     assert_eq!(two.view(&[]), before);
 }
+
+#[test]
+fn line_endings_follow_the_settings_of_each_computer() {
+    for (first, second) in [("\r\n", "\n"), ("\n", "\r\n")] {
+        let setting = |ending| if ending == "\n" { "false" } else { "true" };
+        let one = Lab::with_repo();
+        one.git(&["config", "core.autocrlf", setting(first)]);
+        one.write("a.txt", format!("1{first}"));
+        one.commit("a");
+        one.write("a.txt", format!("1{first}2{first}"));
+        one.git(&["add", "a.txt"]);
+        one.write("a.txt", format!("1{first}2{first}3{first}"));
+        one.write("new.txt", "x\r\ny\n");
+        one.pack();
+
+        let two = Lab::new();
+        two.receive(&one);
+        let config = format!("[core]\n\tautocrlf = {}\n", setting(second));
+        fs::write(two.base.join("gitconfig"), config).unwrap();
+        let before = two.view(&[]);
+        let args = [
+            "unpack",
+            "../out.carryon",
+            "--to",
+            "../new",
+            "--yes",
+            "--passphrase-stdin",
+        ];
+        let out = carryon_with_input(&two, &args, PASSPHRASE);
+        assert!(out.status.success(), "{}", text(&out));
+        let target = two.base.join("new");
+        let read = |name| fs::read_to_string(target.join(name)).unwrap();
+        assert_eq!(read("a.txt"), format!("1{second}2{second}3{second}"));
+        // Git does not know this file, so it is not changed.
+        assert_eq!(read("new.txt"), "x\r\ny\n");
+        let option = format!("core.autocrlf={}", setting(second));
+        let status = two.git_in(&target, &["-c", &option, "status", "--porcelain"]);
+        assert_eq!(status, "MM a.txt\n?? new.txt");
+
+        let again = text(&carryon_with_input(&two, &args, PASSPHRASE));
+        assert!(again.contains("nothing to change"), "{again}");
+        let out = carryon(&two, &["undo", "--yes"]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(two.view(&[]), before);
+    }
+}

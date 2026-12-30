@@ -39,6 +39,8 @@ fn take_back(lab: &Lab) -> Result<()> {
 /// A project with every kind of change.
 fn busy_lab(pushed: bool) -> Lab {
     let lab = Lab::with_repo();
+    // The same bytes on every system, whatever its Git settings are.
+    lab.write(".gitattributes", "* -text\n");
     lab.write("gone.txt", "will be deleted\n");
     lab.write("old name.txt", "will be renamed\n1\n2\n3\n");
     lab.write("data.bin", [0, 1, 2, 255, 0]);
@@ -225,8 +227,9 @@ fn updates_an_existing_folder_and_takes_it_back() {
 fn uses_an_empty_folder_and_a_project_without_commits() {
     let one = Lab::new();
     one.init(&one.project);
+    one.write(".gitattributes", "* -text\n");
     one.write("a.txt", "1\n");
-    one.git(&["add", "a.txt"]);
+    one.git(&["add", "."]);
     one.write("a.txt", "2\n");
     one.write("b.txt", "untracked");
     let two = Lab::new();
@@ -410,15 +413,15 @@ fn a_file_that_left_git_is_kept_as_an_env_file() {
     }
 }
 
-/// Runs `check` for a new and for an existing target, with a function that
-/// makes a new second computer each time.
-fn for_both_targets(check: impl Fn(&dyn Fn() -> (Lab, PathBuf))) {
+/// Runs `check` for a new and for an existing target at the same time, with a
+/// function that makes a new second computer.
+fn for_both_targets(check: impl Fn(&dyn Fn() -> (Lab, PathBuf)) + Sync) {
     let one = busy_lab(true);
     let mut options = one.pack_options();
     options.full_history = true;
     let full = Forge::from(&one.pack_with(&options));
     let forge = Forge::from(&one.pack());
-    check(&|| {
+    let existing = || {
         let two = Lab::new();
         let target = two.clone_of(&one);
         two.git_in(&target, &["reset", "-q", "--hard", "HEAD~1"]);
@@ -430,13 +433,17 @@ fn for_both_targets(check: impl Fn(&dyn Fn() -> (Lab, PathBuf))) {
         write(&target.join(".env"), "KEY=FAKE9");
         forge.save(&two.bundle());
         (two, target)
-    });
-    check(&|| {
+    };
+    let new = || {
         let two = Lab::new();
         let target = two.base.join("some/new");
         // The history comes from the bundle, because tests have no network.
         full.save(&two.bundle());
         (two, target)
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| check(&existing));
+        scope.spawn(|| check(&new));
     });
 }
 

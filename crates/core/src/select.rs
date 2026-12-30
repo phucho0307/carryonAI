@@ -8,7 +8,8 @@ use globset::{GlobBuilder, GlobMatcher};
 
 use crate::agent::AgentRoots;
 use crate::entry_path::{self, collision_key};
-use crate::envfiles::{self, ProjectFile, is_env_name};
+use crate::envfiles::{self, Depth, ProjectFile, is_env_name};
+use crate::library::LibraryFolder;
 use crate::project::{Project, canonical};
 use crate::warning::{Warning, WarningCode, list};
 use crate::{BUNDLE_EXTENSION, Error, Result};
@@ -20,6 +21,8 @@ pub(crate) struct Selected {
     pub untracked: Vec<ProjectFile>,
     pub env: Vec<ProjectFile>,
     pub included: Vec<ProjectFile>,
+    pub libraries: Vec<LibraryFolder>,
+    pub folders: Vec<String>,
     /// Names of all files that were seen in the project.
     pub seen: BTreeSet<String>,
     pub warnings: Vec<Warning>,
@@ -165,11 +168,97 @@ fn is_login(file: &ProjectFile, agent_roots: &[PathBuf]) -> bool {
     is_login_name(&file.path) || agent_roots.iter().any(|r| file.source.starts_with(r))
 }
 
+fn add_libraries(out: &mut Selected, filter: &mut Filter, found: &mut envfiles::EnvScan) {
+    let mut unusable = Vec::new();
+    for mut library in std::mem::take(&mut found.libraries) {
+        // Creating links needs special rights on Windows.
+        let has_links = !library.links.is_empty() || !found.library_links.is_empty();
+        if entry_path::check(&library.path).is_err() || (cfg!(windows) && has_links) {
+            unusable.push(library.path);
+            continue;
+        }
+        library.contents.retain(|f| filter.accept(f));
+        library.links.retain(|l| {
+            let place = format!("{}/{}", library.path, l.path);
+            filter.used.insert(collision_key(&place))
+        });
+        library.files = library.contents.len();
+        library.size = library.contents.iter().map(|f| f.size).sum();
+        out.libraries.push(library);
+    }
+    if !unusable.is_empty() {
+        out.warnings.push(Warning::new(
+            WarningCode::LibrarySkipped,
+            format!(
+                "These libraries cannot be copied, so install them again on the other computer: \
+                 {}.",
+                list(&unusable)
+            ),
+        ));
+    }
+    if !found.library_links.is_empty() {
+        out.warnings.push(Warning::new(
+            WarningCode::FileSkipped,
+            format!(
+                "These links in libraries lead out of the project and are not included: {}.",
+                list(&found.library_links)
+            ),
+        ));
+    }
+}
+
+fn warn_left_out(warnings: &mut Vec<Warning>, left_out: &envfiles::LeftOut, request: &Request<'_>) {
+    if !left_out.environments.is_empty() {
+        warnings.push(Warning::new(
+            WarningCode::LibrarySkipped,
+            format!(
+                "Python environments only work on the computer that made them, so these are not \
+                 included: {}. Make them again on the other computer.",
+                list(&left_out.environments)
+            ),
+        ));
+    }
+    if !left_out.caches.is_empty() {
+        warnings.push(Warning::new(
+            WarningCode::FileSkipped,
+            format!(
+                "Not included, because tools make these caches again: {}.",
+                list(&left_out.caches)
+            ),
+        ));
+    }
+    let known = |path: &String| {
+        let mut nested = request.nested.iter();
+        request.tracked.contains(path) || nested.any(|n| n.trim_end_matches('/') == path)
+    };
+    let repositories: Vec<String> = left_out
+        .repositories
+        .iter()
+        .filter(|p| !known(p))
+        .cloned()
+        .collect();
+    if !repositories.is_empty() {
+        warnings.push(Warning::new(
+            WarningCode::FileSkipped,
+            format!(
+                "Other Git repositories in this folder are not included. Move them one by one: {}.",
+                list(&repositories)
+            ),
+        ));
+    }
+}
+
 pub(crate) struct Request<'a> {
     pub tracked: &'a BTreeSet<String>,
     /// Untracked files that Git does not ignore.
     pub untracked: &'a [String],
+    /// Repositories that there is a warning for already.
+    pub nested: &'a [String],
     pub env: bool,
+    /// Also every file that Git ignores.
+    pub ignored: bool,
+    /// Also installed packages.
+    pub libraries: bool,
     pub include: &'a [String],
 }
 
@@ -191,10 +280,30 @@ pub(crate) fn select(
         used: BTreeSet::new(),
         refused: BTreeMap::new(),
     };
-    let found = envfiles::find(project, request.tracked)?;
+    let depth = Depth {
+        everything: request.ignored || request.libraries,
+        libraries: request.libraries,
+    };
+    let mut found = envfiles::find(project, request.tracked, depth)?;
     let mut links = Vec::new();
+    add_libraries(&mut out, &mut filter, &mut found);
+    if request.ignored {
+        warn_left_out(&mut out.warnings, &found.left_out, request);
+        let folders = std::mem::take(&mut found.empty).into_iter();
+        out.folders = folders
+            .filter(|f| entry_path::check(f).is_ok() && filter.used.insert(collision_key(f)))
+            .collect();
+    }
+    // A project without a .gitignore file lists all packages as new files.
+    let in_library = |path: &str| {
+        let mut parents = path.match_indices('/').map(|(end, _)| &path[..end]);
+        parents.any(|parent| out.libraries.iter().any(|l| l.path == parent))
+    };
 
-    for path in request.untracked.iter().filter(|p| !is_env_name(p)) {
+    for path in request.untracked {
+        if is_env_name(path) || in_library(path) {
+            continue;
+        }
         let source = project.root.join(path);
         let metadata = source.symlink_metadata();
         let metadata = metadata.map_err(Error::io("read", &source))?;
@@ -242,7 +351,8 @@ pub(crate) fn select(
             .collect();
     }
     for file in found.others {
-        if wanted(&file.path)
+        // Always asked, to find patterns that match nothing.
+        if (wanted(&file.path) || request.ignored)
             && !request.tracked.contains(&file.path)
             && !untracked.contains(&file.path)
             && filter.accept(&file)
@@ -250,7 +360,8 @@ pub(crate) fn select(
             out.included.push(file);
         }
     }
-    links.extend(found.links.into_iter().filter(|p| wanted(p)));
+    let wanted_link = |p: &String| wanted(p) || request.ignored;
+    links.extend(found.links.into_iter().filter(wanted_link));
 
     links.sort();
     links.dedup();

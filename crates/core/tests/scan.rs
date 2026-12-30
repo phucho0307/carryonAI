@@ -3,6 +3,7 @@ mod common;
 use std::fs;
 
 use carryon_core::agent::Discovery;
+use carryon_core::envfiles::ProjectFile;
 use carryon_core::git::GitOperation;
 use carryon_core::runtime::Runtime;
 use carryon_core::warning::WarningCode;
@@ -446,4 +447,109 @@ fn changes_nothing_and_reveals_nothing() {
     for secret in [CHAT_SECRET, ENV_SECRET, "FAKE-token"] {
         assert!(!text.contains(secret), "{secret}");
     }
+}
+
+#[test]
+fn everything_means_everything_that_works_elsewhere() {
+    let lab = Lab::with_repo();
+    lab.libraries("1");
+    lab.write(".gitignore", "*\n!.gitignore\n!README.md\n");
+    lab.commit("ignore");
+    lab.write("data.sqlite", "rows");
+    lab.write("dist/deep/app.js", "built");
+    lab.write("build/.env", "A=1");
+    lab.write("vendor/mine.txt", "written by hand");
+    lab.write("php/vendor/composer/installed.json", "{}");
+    lab.write("php/vendor/x/x.php", "x");
+    fs::create_dir_all(lab.path("uploads/empty")).unwrap();
+    // These are left out, and the report says so.
+    lab.write("venv/pyvenv.cfg", "");
+    lab.write("venv/lib/x.py", "x");
+    lab.write("src/__pycache__/x.pyc", "x");
+    lab.write(
+        "target/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    lab.write("target/debug/x", "x");
+    lab.write(".claude/settings.local.json", "{}");
+    lab.write("old.carryon", "x");
+    lab.write("node_modules/.cache/x", "x");
+    lab.write(".codex/auth.json", "{}");
+    lab.init(&lab.path("other"));
+    write(&lab.path("other/x"), "x");
+
+    let options = lab.full_options().scan;
+    let report = carryon_core::scan::scan(&options).unwrap();
+    let paths =
+        |files: &[ProjectFile]| -> Vec<String> { files.iter().map(|f| f.path.clone()).collect() };
+    assert_eq!(paths(&report.env_files), ["build/.env"]);
+    let included = [
+        "data.sqlite",
+        "dist/deep/app.js",
+        "packages/own/index.js",
+        "vendor/mine.txt",
+    ];
+    assert_eq!(paths(&report.included_files), included);
+    let libraries: Vec<_> = report.libraries.iter().map(|l| l.path.as_str()).collect();
+    let expected = ["node_modules", "php/vendor", "web/node_modules"];
+    assert_eq!(libraries, expected);
+    assert_eq!(report.empty_folders, ["uploads/empty"]);
+    assert!(report.full_history);
+
+    let all: String = report.warnings.iter().map(|w| w.message.as_str()).collect();
+    for name in [
+        "venv",
+        "src/__pycache__",
+        "target",
+        ".claude/settings.local.json",
+        "old.carryon",
+        ".codex/auth.json",
+        "other",
+    ] {
+        assert!(all.contains(name), "{name} is not mentioned in {all}");
+    }
+
+    // The packed names are the same as the listed ones.
+    let bundle = lab.pack_with(&lab.full_options());
+    let packed = bundle.files.keys();
+    let hidden = [
+        "pyvenv",
+        "pycache",
+        "CACHEDIR",
+        "settings.local",
+        "auth.json",
+        ".cache",
+        "other/",
+    ];
+    for name in packed {
+        assert!(!hidden.iter().any(|h| name.contains(h)), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_in_libraries_must_stay_in_the_project() {
+    use std::os::unix::fs::symlink;
+    let lab = Lab::with_repo();
+    lab.libraries("1");
+    write(&lab.base.join("secret/key"), "FAKE");
+    let bad = [
+        "/etc/hostname",
+        "../../secret",
+        "../../secret/key",
+        "../.git/config",
+    ];
+    for (n, target) in bad.iter().enumerate() {
+        symlink(target, lab.path(&format!("node_modules/bad{n}"))).unwrap();
+    }
+    let options = lab.full_options().scan;
+    let report = carryon_core::scan::scan(&options).unwrap();
+    let all: String = report.warnings.iter().map(|w| w.message.as_str()).collect();
+    for n in 0..bad.len() {
+        assert!(all.contains(&format!("node_modules/bad{n}")), "{all}");
+    }
+    let bundle = lab.pack_with(&lab.full_options());
+    let links = bundle.manifest["libraries"][0]["links"].as_array().unwrap();
+    let links: Vec<_> = links.iter().map(|l| l["path"].as_str().unwrap()).collect();
+    assert_eq!(links, [".bin/vite", "own"]);
 }

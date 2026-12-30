@@ -12,8 +12,8 @@ use crate::envfiles::ProjectFile;
 use crate::git::{Git, GitState};
 use crate::hash::Hashed;
 use crate::manifest::{
-    AgentInfo, Commits, Entry, EntryKind, FORMAT_VERSION, GitInfo, MANIFEST_NAME, Manifest,
-    SessionInfo, Source,
+    AgentInfo, Commits, Entry, EntryKind, FORMAT_VERSION, GitInfo, Library, MANIFEST_NAME,
+    Manifest, SessionInfo, Source,
 };
 use crate::passphrase::Passphrase;
 use crate::paths::PathStyle;
@@ -45,8 +45,6 @@ impl Default for Limits {
 #[derive(Debug, Clone)]
 pub struct PackOptions {
     pub scan: ScanOptions,
-    /// Include every branch and tag, not only unpushed commits.
-    pub full_history: bool,
     pub limits: Limits,
 }
 
@@ -56,7 +54,6 @@ pub struct PackPlan {
     pub report: ScanReport,
     git: Git,
     state: GitState,
-    full_history: bool,
     limits: Limits,
 }
 
@@ -85,10 +82,6 @@ pub fn plan(options: &PackOptions) -> Result<PackPlan> {
     if !state.unmerged.is_empty() {
         return Err(Error::UnmergedFiles(list(&state.unmerged)));
     }
-    if options.full_history {
-        let covered = |w: &Warning| w.code == WarningCode::OtherBranchesUnpushed;
-        report.warnings.retain(|w| !covered(w));
-    }
     if report.agents.iter().any(|a| !a.sessions.is_empty()) {
         report.warnings.push(Warning::new(
             WarningCode::ChatsMayHoldSecrets,
@@ -100,17 +93,11 @@ pub fn plan(options: &PackOptions) -> Result<PackPlan> {
         report,
         git,
         state,
-        full_history: options.full_history,
         limits: options.limits,
     })
 }
 
 impl PackPlan {
-    /// Whether every branch and tag is included.
-    pub fn includes_full_history(&self) -> bool {
-        self.full_history || self.state.remote.is_none()
-    }
-
     /// Where the bundle goes when `output` is not given or is a folder. Fails
     /// early if a file is already there.
     pub fn output_path(&self, output: Option<&Path>, overwrite: bool) -> Result<PathBuf> {
@@ -187,7 +174,7 @@ impl PackPlan {
     /// Opens everything, and hashes it for the manifest.
     fn collect(&self) -> Result<(Manifest, Vec<Item>)> {
         let mut items = Vec::new();
-        let full = self.includes_full_history();
+        let full = self.report.full_history;
         let bundle = self.git.bundle(&self.state, full)?;
         let mut commits = Commits::None;
         let mut requires = Vec::new();
@@ -224,6 +211,10 @@ impl PackPlan {
         ] {
             items.extend(files.iter().map(|f| Item::project(folder, kind, f)));
         }
+        for library in &self.report.libraries {
+            let files = library.contents.iter();
+            items.extend(files.map(|f| Item::project("libraries", EntryKind::Library, f)));
+        }
         let mut agents = Vec::new();
         for found in &self.report.agents {
             for session in &found.sessions {
@@ -246,9 +237,21 @@ impl PackPlan {
             });
         }
 
-        if items.len() > self.limits.entries {
+        let libraries: Vec<Library> = self
+            .report
+            .libraries
+            .iter()
+            .map(|l| Library {
+                path: l.path.clone(),
+                links: l.links.clone(),
+            })
+            .collect();
+        let folders = self.report.empty_folders.clone();
+        let links = libraries.iter().map(|l| l.links.len() + 1);
+        let count = items.len() + folders.len() + links.sum::<usize>();
+        if count > self.limits.entries {
             return Err(Error::TooManyEntries {
-                found: items.len(),
+                found: count,
                 limit: self.limits.entries,
             });
         }
@@ -278,6 +281,7 @@ impl PackPlan {
             created_at: Timestamp::now(),
             source: Source {
                 os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
                 path_style: PathStyle::host(),
                 project_name: project.name.clone(),
                 project_path: project.root_text().to_owned(),
@@ -294,6 +298,8 @@ impl PackPlan {
             },
             agents,
             runtimes: self.report.runtimes.clone(),
+            libraries,
+            folders,
             entries,
         };
         // The same check as when opening, so a bundle that cannot be opened is
@@ -402,7 +408,11 @@ impl Item {
             kind: self.kind,
             size,
             sha256,
-            executable: executable && self.kind == EntryKind::Untracked,
+            executable: executable
+                && matches!(
+                    self.kind,
+                    EntryKind::Untracked | EntryKind::Included | EntryKind::Library
+                ),
             modified,
         })
     }
@@ -435,8 +445,7 @@ fn write_bundle(
     let compressed = zstd::Encoder::new(encrypted, 0).map_err(Error::WriteBundle)?;
     let mut tar = tar::Builder::new(compressed);
 
-    let json =
-        serde_json::to_vec_pretty(manifest).map_err(|e| Error::WriteBundle(io::Error::other(e)))?;
+    let json = serde_json::to_vec(manifest).map_err(|e| Error::WriteBundle(io::Error::other(e)))?;
     append(&mut tar, MANIFEST_NAME, json.len() as u64, false, &json[..])
         .map_err(Error::WriteBundle)?;
     for (mut item, entry) in items.into_iter().zip(&manifest.entries) {

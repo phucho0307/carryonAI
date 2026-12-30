@@ -17,6 +17,7 @@ pub enum WarningCode {
     OtherBranchesUnpushed,
     TrackedEnvChanged,
     FileSkipped,
+    LibrarySkipped,
     SessionMayBeRunning,
     SessionMalformedLines,
     SessionUnreadable,
@@ -32,6 +33,7 @@ pub enum WarningCode {
     CanRunCommands,
     KeptYours,
     BranchKept,
+    OtherVersion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

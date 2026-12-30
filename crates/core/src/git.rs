@@ -63,6 +63,9 @@ pub struct GitState {
     pub unmerged: Vec<String>,
     #[serde(skip)]
     pub(crate) commits_size: u64,
+    /// Other repositories inside this one, except submodules.
+    #[serde(skip)]
+    pub(crate) nested: Vec<String>,
     #[serde(skip)]
     pub(crate) warnings: Vec<Warning>,
 }
@@ -350,6 +353,18 @@ impl Git {
     }
 
     /// Every path that Git tracks.
+    /// The size of the whole history on disk.
+    pub(crate) fn history_size(&self) -> Result<u64> {
+        let action = "measure the history";
+        let text = self.text(action, &["count-objects", "-v"])?;
+        let field = |name| {
+            let value = text.lines().find_map(|l| l.strip_prefix(name));
+            value.and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let kib = field("size:").unwrap_or(0) + field("size-pack:").unwrap_or(0);
+        Ok(kib * 1024)
+    }
+
     pub(crate) fn tracked(&self) -> Result<BTreeSet<String>> {
         let out = self.output("list tracked files", &["ls-files", "-z"])?;
         Ok(fields(&out).collect())
@@ -431,6 +446,7 @@ impl Git {
             operation,
             unmerged: changes.unmerged,
             commits_size,
+            nested: changes.nested,
             warnings,
         })
     }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use carryon_core::agent::{AgentKind, Discovery, Session};
@@ -9,7 +10,7 @@ use carryon_core::pack::{PackPlan, PackReport};
 use carryon_core::runtime::{Runtime, Runtimes};
 use carryon_core::scan::ScanReport;
 use carryon_core::undo::Undo;
-use carryon_core::unpack::{ChatAction, CodePlan, FileAction, UnpackPlan};
+use carryon_core::unpack::{ChatAction, CodePlan, FileAction, LibraryAction, UnpackPlan};
 use carryon_core::warning::Warning;
 use carryon_core::{APP_NAME, BUNDLE_EXTENSION};
 
@@ -56,7 +57,7 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 
 /// What a pack will hold.
 pub fn plan(out: &mut impl Write, plan: &PackPlan) -> io::Result<()> {
-    list(out, &plan.report, plan.includes_full_history())
+    scan(out, &plan.report)
 }
 
 pub fn packed(out: &mut impl Write, report: &PackReport) -> io::Result<()> {
@@ -130,7 +131,7 @@ pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan)
     for (title, kind) in [
         ("New files", EntryKind::Untracked),
         ("Env files (values are never shown)", EntryKind::Env),
-        ("Other files", EntryKind::Included),
+        ("Files that Git ignores", EntryKind::Included),
         (
             "Claude Code memory, which guides new chats",
             EntryKind::Memory,
@@ -153,6 +154,33 @@ pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan)
         if files.len() > SHOWN {
             writeln!(out, "  and {} more", files.len() - SHOWN)?;
         }
+    }
+
+    if !plan.libraries.is_empty() {
+        writeln!(out, "\nLibraries")?;
+    }
+    for library in plan.libraries.iter().take(SHOWN) {
+        let action = match library.action {
+            LibraryAction::Add => "add",
+            LibraryAction::AlreadyThere => "same",
+            LibraryAction::KeepYours => "keep yours",
+            LibraryAction::Replace => "replace",
+            LibraryAction::WrongSystem => "leave out",
+        };
+        let files = plural(library.files as u64, "file", "files");
+        let size = size(library.size);
+        writeln!(
+            out,
+            "  {action:<10}  {}  {files}  {size}",
+            name(&library.path)
+        )?;
+    }
+    if plan.libraries.len() > SHOWN {
+        writeln!(out, "  and {} more", plan.libraries.len() - SHOWN)?;
+    }
+    if !plan.folders.is_empty() {
+        let folders = plural(plan.folders.len() as u64, "empty folder", "empty folders");
+        writeln!(out, "\nAlso {folders}")?;
     }
 
     if !plan.chats.is_empty() {
@@ -182,6 +210,9 @@ pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan)
         installs: plan.installs.clone(),
         installed: Vec::new(),
     };
+    if tools.required.is_empty() && tools.installs.is_empty() && !plan.other_computer.is_empty() {
+        writeln!(out, "\nTools")?;
+    }
     runtimes(out, &tools)?;
     for i in &plan.other_computer {
         let version = name(&i.version);
@@ -273,22 +304,34 @@ pub fn undo_plan(out: &mut impl Write, undo: &Undo) -> io::Result<()> {
 }
 
 pub fn scan(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
-    list(out, report, false)
-}
-
-fn list(out: &mut impl Write, report: &ScanReport, full_history: bool) -> io::Result<()> {
     writeln!(out, "Project  {}", name(&report.project.name))?;
     let root = report.project.root.to_string_lossy();
     writeln!(out, "         {}", name(&root))?;
     if let Some(state) = &report.git {
-        git(out, state, full_history)?;
+        git(out, state, report.full_history)?;
     }
     files(out, "New files", &report.untracked_files)?;
     for found in &report.agents {
         agent(out, found)?;
     }
     files(out, "Env files (values are never shown)", &report.env_files)?;
-    files(out, "Files you asked for", &report.included_files)?;
+    ignored(out, &report.included_files)?;
+    if !report.libraries.is_empty() {
+        writeln!(out, "\nLibraries")?;
+        for library in report.libraries.iter().take(SHOWN) {
+            let files = plural(library.files as u64, "file", "files");
+            let size = size(library.size);
+            writeln!(out, "  {}  {files}  {size}", name(&library.path))?;
+        }
+        if report.libraries.len() > SHOWN {
+            writeln!(out, "  and {} more", report.libraries.len() - SHOWN)?;
+        }
+    }
+    if !report.empty_folders.is_empty() {
+        let folders = report.empty_folders.len() as u64;
+        let folders = plural(folders, "empty folder", "empty folders");
+        writeln!(out, "\nAlso {folders}")?;
+    }
     runtimes(out, &report.runtimes)?;
     let total = size(report.estimated_size);
     writeln!(out, "\nEstimated size  {total} before compression")?;
@@ -305,6 +348,31 @@ fn files(out: &mut impl Write, title: &str, files: &[ProjectFile]) -> io::Result
     }
     if files.len() > SHOWN {
         writeln!(out, "  and {} more", files.len() - SHOWN)?;
+    }
+    Ok(())
+}
+
+/// Files that Git ignores can be many, so they are added up by folder.
+fn ignored(out: &mut impl Write, all: &[ProjectFile]) -> io::Result<()> {
+    let title = "Files that Git ignores";
+    if all.len() <= SHOWN {
+        return files(out, title, all);
+    }
+    let mut folders: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for file in all {
+        let top = file.path.split_inclusive('/').next().unwrap_or_default();
+        let sum = folders.entry(top).or_default();
+        sum.0 += 1;
+        sum.1 += file.size;
+    }
+    writeln!(out, "\n{title}")?;
+    // All of them, because this is where forgotten secrets are.
+    for (folder, (count, bytes)) in folders {
+        let files = match folder.ends_with('/') {
+            true => format!("{}  ", plural(count, "file", "files")),
+            false => String::new(),
+        };
+        writeln!(out, "  {}  {files}{}", name(folder), size(bytes))?;
     }
     Ok(())
 }

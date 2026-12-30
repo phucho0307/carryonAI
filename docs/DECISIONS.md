@@ -13,9 +13,21 @@ decided afterwards. Where they differ, this file wins.
 
 ## What is moved
 
-- Unpushed commits of the current branch. Other branches with unpushed commits give a
-  warning. `--full-history` includes every branch and tag.
-- With no usable remote, every branch and tag is included.
+- **Everything, so that the project is the same on both computers, without any cloud.** This is
+  the default since the owner asked for it, and replaces the rule to skip `node_modules` and
+  other ignored files. It includes every commit, branch, and tag, all files that Git ignores,
+  installed libraries, and empty folders. The other computer needs no network.
+- `--light` makes the small file from the original request: only unpushed commits of the current
+  branch, and no ignored files except env files. Other branches with unpushed commits give a
+  warning. With no usable remote, every branch and tag is included. `--no-libraries` leaves out
+  only the libraries.
+- Libraries are `node_modules`, `bower_components`, `Pods`, and the `vendor` folders of Composer
+  and Bundler. They are moved and replaced as a whole. When they differ on the target, they are
+  replaced after a backup, unless the code there is newer.
+- Libraries hold programs for one system and processor. When these differ, they are left out and
+  the install command is shown.
+- Always left out, with a message: Python environments, which only work where they were made;
+  caches that tools fill again; and other repositories inside the project.
 - "Unpushed" is compared with the last fetch, because the tool makes no network calls.
 - All chats started in the repository or a folder inside it, but not in other worktrees.
 - For Claude Code also subagent transcripts, saved tool results, and memory files. Memory is
@@ -24,7 +36,10 @@ decided afterwards. Where they differ, this file wins.
 - Every `.env` or `.env.*` file that Git does not track counts as an env file, ignored or not,
   so `--no-env` leaves all of them out. Changes to env files that Git tracks are part of the
   code changes and give a warning.
-- Links are never packed.
+- Links are packed only in libraries, which do not work without them. The original request refuses
+  all links, so this is as strict as possible: they are in the list of contents and not in the
+  archive, may only lead to a place in the project and not into `.git`, are made last, and
+  nothing can be stored below one. All other links are left out.
 - `scan` works without a Git repository. `pack` does not.
 
 ## Unpacking
@@ -55,6 +70,8 @@ decided afterwards. Where they differ, this file wins.
   nothing. In a project that the unpack made, new files, commits, branches, or settings also
   stop it. Installed packages, such as `node_modules`, do not.
 - Text in a chat that you continued after unpacking counts as a change, so `undo` then refuses.
+- Replaced libraries are kept in `.git/carryon` of the project until 3 newer unpacks were made,
+  because only a move on the same disk is quick and safe.
 - After `undo`, unused commit data stays in the target's Git store until Git cleans it up.
 
 ### Known limit: going back and forth

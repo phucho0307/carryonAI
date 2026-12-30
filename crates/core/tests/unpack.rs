@@ -9,7 +9,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use carryon_core::apply::Stage;
-use carryon_core::unpack::{ChatAction, UnpackOptions};
+use carryon_core::unpack::{ChatAction, LibraryAction, LibraryPlan, UnpackOptions};
+use carryon_core::warning::WarningCode;
 use carryon_core::{Error, Result, undo};
 use common::{Forge, Lab, make_old, write};
 use serde_json::{Value, json};
@@ -19,7 +20,8 @@ const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
 
 /// Moves the bundle over, encrypted again with less work to keep this fast.
 fn send(one: &Lab, two: &Lab) {
-    Forge::from(&one.pack()).save(&two.bundle());
+    let bundle = one.pack_with(&one.full_options());
+    Forge::from(&bundle).save(&two.bundle());
 }
 
 fn apply(lab: &Lab, options: &UnpackOptions) -> Result<String> {
@@ -62,6 +64,9 @@ fn busy_lab(pushed: bool) -> Lab {
     lab.write("notes/run.sh", "#!/bin/sh\n");
     lab.write(".env", "KEY=FAKE1");
     lab.write("api/.env.local", "KEY=FAKE2");
+    lab.write("ignored/data.db", "rows");
+    fs::create_dir_all(lab.path("uploads/new")).unwrap();
+    lab.libraries("1");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -103,14 +108,15 @@ fn files(lab: &Lab, repo: &Path) -> BTreeMap<String, String> {
     lab.view(&[])
         .into_iter()
         .filter_map(|(name, text)| Some((name.strip_prefix(&start)?.to_owned(), text)))
-        .filter(|(name, _)| !name.contains(".env"))
+        .filter(|(name, _)| !name.contains(".env") && name != "ignored/data.db")
         .collect()
 }
 
 fn assert_arrived(one: &Lab, two: &Lab, target: &Path) {
     assert_eq!(code(one, &one.project), code(two, target));
     assert_eq!(files(one, &one.project), files(two, target));
-    for name in [".env", "api/.env.local"] {
+    // These can hold secrets, so only the user can read them.
+    for name in [".env", "api/.env.local", "ignored/data.db"] {
         let path = target.join(name);
         assert_eq!(fs::read(&path).unwrap(), fs::read(one.path(name)).unwrap());
         #[cfg(unix)]
@@ -417,10 +423,10 @@ fn a_file_that_left_git_is_kept_as_an_env_file() {
 /// function that makes a new second computer.
 fn for_both_targets(check: impl Fn(&dyn Fn() -> (Lab, PathBuf)) + Sync) {
     let one = busy_lab(true);
-    let mut options = one.pack_options();
-    options.full_history = true;
+    let mut options = one.full_options();
     let full = Forge::from(&one.pack_with(&options));
-    let forge = Forge::from(&one.pack());
+    options.scan.full_history = false;
+    let forge = Forge::from(&one.pack_with(&options));
     let existing = || {
         let two = Lab::new();
         let target = two.clone_of(&one);
@@ -431,6 +437,8 @@ fn for_both_targets(check: impl Fn(&dyn Fn() -> (Lab, PathBuf)) + Sync) {
         let first = fs::read_to_string(chat).unwrap();
         write(&mine, first.lines().next().unwrap().to_owned() + "\n");
         write(&target.join(".env"), "KEY=FAKE9");
+        write(&target.join("node_modules/vite/index.js"), "old");
+        write(&target.join("node_modules/old/index.js"), "old");
         forge.save(&two.bundle());
         (two, target)
     };
@@ -923,7 +931,7 @@ fn damage(forge: &mut Forge, random: &mut Random) {
 fn survives_random_damage() {
     let rounds = std::env::var("CARRYON_ROUNDS").map_or(60, |n| n.parse().unwrap());
     let one = busy_lab(false);
-    let good = Forge::from(&one.pack());
+    let good = Forge::from(&one.pack_with(&one.full_options()));
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let good = &good;
@@ -1016,6 +1024,95 @@ fn keeps_three_private_backups() {
         "KEY=FAKE1"
     );
     assert!(matches!(take_back(&two), Err(Error::NothingToUndo)));
+}
+
+#[test]
+fn a_second_move_replaces_old_libraries() {
+    let one = Lab::with_repo();
+    // The same bytes on every system, whatever its Git settings are.
+    one.write(".gitattributes", "* -text\n");
+    one.commit("attributes");
+    one.libraries("1");
+    let two = Lab::new();
+    let target = two.base.join("app");
+    send(&one, &two);
+    unpack(&two, &target).unwrap();
+    let modules = |lab: &Lab, project: &Path| -> BTreeMap<String, String> {
+        let files = files(lab, project).into_iter();
+        files.filter(|(n, _)| n.contains("node_modules")).collect()
+    };
+    assert_eq!(modules(&one, &one.project), modules(&two, &target));
+    let first = two.view(&[&target]);
+
+    // Another version, and a cache that was made here.
+    fs::remove_dir_all(one.path("node_modules")).unwrap();
+    one.libraries("2");
+    write(&target.join("node_modules/.cache/x"), "cache");
+    let cached = two.view(&[&target]);
+    send(&one, &two);
+    let plan = two.plan(&target).unwrap();
+    let actions: Vec<_> = plan
+        .libraries
+        .iter()
+        .map(|l| (&*l.path, l.action))
+        .collect();
+    let expected = [
+        ("node_modules", LibraryAction::Replace),
+        ("web/node_modules", LibraryAction::AlreadyThere),
+    ];
+    assert_eq!(actions, expected);
+    unpack(&two, &target).unwrap();
+    assert_eq!(modules(&one, &one.project), modules(&two, &target));
+    assert!(two.plan(&target).unwrap().is_empty());
+
+    take_back(&two).unwrap();
+    assert_eq!(two.view(&[&target]), cached);
+    assert!(!target.join(".git/carryon").exists());
+    fs::remove_dir_all(target.join("node_modules/.cache")).unwrap();
+    assert_eq!(two.view(&[&target]), first);
+
+    // Old packages do not pile up.
+    for n in 3..9 {
+        one.write("node_modules/vite/index.js", format!("{n}"));
+        send(&one, &two);
+        unpack(&two, &target).unwrap();
+    }
+    let kept = fs::read_dir(target.join(".git/carryon")).unwrap().count();
+    assert_eq!(kept, 3);
+    assert_eq!(
+        two.git_in(&target, &["status", "--porcelain"]),
+        "?? packages/"
+    );
+}
+
+#[test]
+fn libraries_for_another_system_are_left_out() {
+    let one = Lab::with_repo();
+    one.libraries("1");
+    one.write("package-lock.json", "{}");
+    let mut forge = Forge::from(&one.pack_with(&one.full_options()));
+    let two = Lab::new();
+    let target = two.base.join("app");
+    forge.save(&two.bundle());
+    let plan = two.plan(&target).unwrap();
+    // Nothing to install, because the packages come along.
+    assert!(plan.installs.is_empty());
+
+    for (field, value) in [("os", "plan9"), ("arch", "z80")] {
+        let old = forge.manifest["source"][field].take();
+        forge.manifest["source"][field] = json!(value);
+        forge.save(&two.bundle());
+        let plan = two.plan(&target).unwrap();
+        let wrong = |l: &LibraryPlan| l.action == LibraryAction::WrongSystem;
+        assert!(plan.libraries.iter().all(wrong));
+        assert_eq!(plan.installs[0].command, ["npm", "ci"]);
+        let warnings = common::codes(&plan.warnings);
+        assert!(warnings.contains(&WarningCode::LibrarySkipped));
+        unpack(&two, &target).unwrap();
+        assert!(!target.join("node_modules").exists());
+        take_back(&two).unwrap();
+        forge.manifest["source"][field] = old;
+    }
 }
 
 #[test]

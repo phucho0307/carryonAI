@@ -9,7 +9,8 @@ file, chat, or env file.
 
 ## What a `.carryon` file holds
 
-Your chats, your unfinished code, and the values in your `.env` files. Chats often contain
+Your chats, your whole project, and the values in your `.env` files. Also files that Git ignores,
+such as local databases and private keys, so look at the list before you agree. Chats often contain
 passwords and keys that were pasted or printed in them. Treat the file like a list of your
 passwords:
 
@@ -28,7 +29,7 @@ passwords:
 | Something goes wrong halfway | Everything is put back. After a crash, `carryon undo` does it |
 | Others use the same computer | On Linux and macOS, the file, env files, chats, and backups can only be read by you. On Windows this depends on the folder |
 
-A file is refused when it has names that lead out of the project, links, devices, repeated names,
+A file is refused when it has names that lead out of the project, links that do, devices, repeated names,
 names that are the same on some systems, hidden data, contents that do not match its list, too much
 data, Git addresses that could run a command, chat logins, or install commands that `carryon` does
 not know. The full list is in [docs/FORMAT.md](docs/FORMAT.md).
@@ -51,8 +52,11 @@ not know. The full list is in [docs/FORMAT.md](docs/FORMAT.md).
   of the Git history are not listed.
 - **Chats and memory files can influence the AI.** A chat from someone else can contain
   instructions for it. Only continue chats that you trust.
+- **Installed libraries.** They come from the other computer and not from the official registry, and
+  are not compared with it. If you do not trust that computer, delete them and install again.
 - **Other programs on your computer** that run as you can read everything you can.
 - **Backups.** The last 3 unpacks can be undone. For that, replaced env files and chats are kept in
-  a private folder, not encrypted. [docs/DECISIONS.md](docs/DECISIONS.md) says where. You can
+  a private folder, not encrypted. Replaced libraries are kept in `.git/carryon` of the project.
+  [docs/DECISIONS.md](docs/DECISIONS.md) says where. You can
   delete that folder at any time when no unpack is running.
 - **Traces on the disk.** Deleted files can sometimes be recovered. Use full disk encryption.

@@ -158,7 +158,7 @@ fn includes_all_history_without_a_remote_or_when_asked() {
     assert_eq!(refs(&lab.pack()), all);
     lab.pushed_remote();
     let mut options = lab.pack_options();
-    options.full_history = true;
+    options.scan.full_history = true;
     assert_eq!(refs(&lab.pack_with(&options)), all);
 }
 
@@ -202,7 +202,7 @@ fn manifest_describes_every_file() {
 
     let bundle = lab.pack_with(&options);
     let manifest = &bundle.manifest;
-    assert_eq!(manifest["format_version"], 1);
+    assert_eq!(manifest["format_version"], 2);
     assert_eq!(manifest["source"]["os"], std::env::consts::OS);
     let root = lab.project.to_str().unwrap();
     assert_eq!(manifest["source"]["project_path"], root);

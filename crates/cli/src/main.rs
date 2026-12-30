@@ -34,6 +34,9 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Show what 'pack --light' would take.
+        #[arg(long)]
+        light: bool,
     },
     /// Write the project, its chats, and its env files into one encrypted file.
     Pack(PackArguments),
@@ -99,8 +102,15 @@ struct PackArguments {
     /// Leave out chats.
     #[arg(long)]
     no_sessions: bool,
-    /// Include every branch and tag, not only unpushed commits.
+    /// Leave out installed packages, such as node_modules.
     #[arg(long)]
+    no_libraries: bool,
+    /// Make a small file: only chats, env files, and code that is not on the
+    /// remote yet. The other computer downloads the rest.
+    #[arg(long)]
+    light: bool,
+    /// With --light: include every branch and tag, not only unpushed commits.
+    #[arg(long, requires = "light")]
     full_history: bool,
     /// Replace the output file if it exists.
     #[arg(long)]
@@ -140,8 +150,14 @@ fn is_closed_pipe(e: &anyhow::Error) -> bool {
 fn run(cli: Cli) -> Result<()> {
     let mut out = io::stdout().lock();
     match cli.command {
-        Command::Scan { path, json } => {
-            let report = scan(&ScanOptions::new(path, AgentRoots::from_env()?))?;
+        Command::Scan { path, json, light } => {
+            let agents = AgentRoots::from_env()?;
+            let options = if light {
+                ScanOptions::light(path, agents)
+            } else {
+                ScanOptions::new(path, agents)
+            };
+            let report = scan(&options)?;
             if json {
                 let text = serde_json::to_string_pretty(&report).context("could not write JSON")?;
                 writeln!(out, "{text}")?;
@@ -233,9 +249,11 @@ fn pack(out: &mut impl Write, arguments: PackArguments) -> Result<()> {
             agents: AgentRoots::from_env()?,
             env: !arguments.no_env,
             sessions: !arguments.no_sessions,
+            libraries: !arguments.light && !arguments.no_libraries,
+            ignored: !arguments.light,
+            full_history: !arguments.light || arguments.full_history,
             include: arguments.include,
         },
-        full_history: arguments.full_history,
         limits: limits(arguments.max_files, arguments.max_size),
     })?;
     let path = plan

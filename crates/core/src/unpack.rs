@@ -11,9 +11,10 @@ use sha2::{Digest, Sha256};
 use crate::agent::{AgentAdapter, AgentKind, AgentRoots};
 use crate::bundle::Bundle;
 use crate::entry_path::collision_key;
-use crate::fsutil::{changed_recently, look};
+use crate::fsutil::{changed_recently, is_folder, look};
 use crate::git::{Git, GitState, Remote};
 use crate::hash::{hash_file, hex};
+use crate::library;
 use crate::manifest::{
     Commits, Entry, EntryKind, GitInfo, GitRef, MAX_NEWEST, Manifest, STAGED_PATCH, SessionInfo,
     UNSTAGED_PATCH,
@@ -22,7 +23,7 @@ use crate::paths::PathStyle;
 use crate::project::canonical;
 use crate::restore::RepoChange;
 use crate::rewrite::{PathMap, Rewriter};
-use crate::runtime::{self, Install, Installed, Requirement};
+use crate::runtime::{self, Install, Installed, Requirement, Runtime};
 use crate::select::is_local_settings;
 use crate::state::StateDir;
 use crate::warning::{Warning, WarningCode, count, list};
@@ -114,7 +115,11 @@ pub struct ChatPlan {
 impl UnpackPlan {
     /// Everything is here already, or stays as it is.
     pub fn is_empty(&self) -> bool {
-        self.writes.is_empty() && self.repo.is_none() && !self.creates_target
+        self.writes.is_empty()
+            && self.repo.is_none()
+            && !self.creates_target
+            && self.folders.is_empty()
+            && !self.libraries.iter().any(LibraryPlan::is_written)
     }
 }
 
@@ -147,6 +152,34 @@ pub struct FilePlan {
     pub action: FileAction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LibraryAction {
+    Add,
+    AlreadyThere,
+    /// The code here is newer, so the packages here stay too.
+    KeepYours,
+    /// The packages here are different and are replaced, after a backup.
+    Replace,
+    /// They were made for another system or processor.
+    WrongSystem,
+}
+
+/// What happens to a folder with installed packages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LibraryPlan {
+    pub path: String,
+    pub files: usize,
+    pub size: u64,
+    pub action: LibraryAction,
+}
+
+impl LibraryPlan {
+    pub(crate) fn is_written(&self) -> bool {
+        matches!(self.action, LibraryAction::Add | LibraryAction::Replace)
+    }
+}
+
 /// Everything that unpacking would do. Nothing has been changed yet.
 #[derive(Debug, Serialize)]
 pub struct UnpackPlan {
@@ -156,6 +189,9 @@ pub struct UnpackPlan {
     pub branch: Option<String>,
     pub code: CodePlan,
     pub files: Vec<FilePlan>,
+    pub libraries: Vec<LibraryPlan>,
+    /// Empty folders that are missing here.
+    pub folders: Vec<String>,
     pub chats: Vec<ChatPlan>,
     /// Runtime versions the project asks for.
     pub required: Vec<Requirement>,
@@ -364,7 +400,10 @@ pub fn plan(bundle: &Bundle, options: &UnpackOptions) -> Result<UnpackPlan> {
     };
     planner.look_at_chats()?;
     bundle.read(|entry, data| match entry.kind {
-        EntryKind::GitBundle | EntryKind::StagedPatch | EntryKind::UnstagedPatch => Ok(()),
+        EntryKind::GitBundle
+        | EntryKind::StagedPatch
+        | EntryKind::UnstagedPatch
+        | EntryKind::Library => Ok(()),
         EntryKind::Session => planner.compare_chat_file(entry, data),
         EntryKind::Memory => planner.compare_memory(entry),
         EntryKind::Untracked | EntryKind::Env | EntryKind::Included => {
@@ -373,6 +412,10 @@ pub fn plan(bundle: &Bundle, options: &UnpackOptions) -> Result<UnpackPlan> {
     })?;
     planner.decide_chats(bundle)?;
     planner.finish_files()?;
+    if options.code {
+        planner.plan_libraries(&found, &code)?;
+        planner.plan_folders(&found);
+    }
     Ok(planner.finish(matches!(found, Target::New), code, repo))
 }
 
@@ -638,6 +681,8 @@ struct Planner<'a> {
     compared: BTreeMap<&'a str, ChatFile>,
     writes: Vec<PlannedWrite>,
     files: Vec<FilePlan>,
+    libraries: Vec<LibraryPlan>,
+    folders: Vec<String>,
     chats: Vec<ChatPlan>,
     warnings: Vec<Warning>,
 }
@@ -671,6 +716,8 @@ impl<'a> Planner<'a> {
             compared: BTreeMap::new(),
             writes: Vec::new(),
             files: Vec::new(),
+            libraries: Vec::new(),
+            folders: Vec::new(),
             chats: Vec::new(),
             warnings: Vec::new(),
         })
@@ -930,6 +977,108 @@ impl<'a> Planner<'a> {
         self.plan_file(entry, Base::Agent(kind), name, place, here.as_deref())
     }
 
+    /// Refuses a place in the project that is in the data folder of a chat tool.
+    fn check_agent_roots(&self, name: &str) -> Result<()> {
+        // Some systems ignore letter case, so compare without it.
+        let key = |p: &Path| PathBuf::from(collision_key(&p.to_string_lossy()));
+        let path = key(&self.target.join(name));
+        let mut roots = self.roots.values().flatten().map(|r| key(r));
+        if roots.any(|r| path.starts_with(r)) {
+            return Err(Error::UnsafeBundle(format!(
+                "{name:?} would change the settings of a chat tool"
+            )));
+        }
+        Ok(())
+    }
+
+    fn plan_libraries(&mut self, found: &Target, code: &CodePlan) -> Result<()> {
+        for library in &self.manifest.libraries {
+            self.check_agent_roots(&library.path)?;
+            let inside = self.target.join(&library.path);
+            if self
+                .roots
+                .values()
+                .flatten()
+                .any(|r| r.starts_with(&inside))
+            {
+                return Err(Error::InTheWay(inside));
+            }
+            let files = self.manifest.library_files(library);
+            let (files, size) = files.fold((0, 0), |(n, size), (_, e)| (n + 1, size + e.size));
+            let is_here = match found {
+                Target::New => false,
+                _ => is_folder(&self.target, &library.path)?,
+            };
+            let action = if !library::fits_here(self.manifest, library) {
+                LibraryAction::WrongSystem
+            } else if *code == CodePlan::KeepNewer {
+                LibraryAction::KeepYours
+            } else if !is_here {
+                LibraryAction::Add
+            } else if library::is_same(&self.target, self.manifest, library)? {
+                LibraryAction::AlreadyThere
+            } else {
+                LibraryAction::Replace
+            };
+            self.libraries.push(LibraryPlan {
+                path: library.path.clone(),
+                files,
+                size,
+                action,
+            });
+        }
+        if let (Target::Repository(git), CodePlan::AlreadyThere) = (found, code) {
+            // In the other cases this is checked with the new code.
+            let names = self.libraries.iter().filter(|l| l.is_written());
+            git.check_overlap("HEAD", names.map(|l| l.path.as_str()))?;
+        }
+        let wrong: Vec<String> = self
+            .libraries
+            .iter()
+            .filter(|l| l.action == LibraryAction::WrongSystem)
+            .map(|l| l.path.clone())
+            .collect();
+        if !wrong.is_empty() {
+            let source = &self.manifest.source;
+            self.warnings.push(Warning::new(
+                WarningCode::LibrarySkipped,
+                format!(
+                    "These libraries were made for {} on {} and do not work here, so install them \
+                     again: {}.",
+                    source.os,
+                    source.arch,
+                    list(&wrong)
+                ),
+            ));
+        }
+        let modules = |l: &LibraryPlan| l.is_written() && l.path.ends_with("node_modules");
+        if self.libraries.iter().any(modules)
+            && let Some((there, here)) = runtime::other_node(&self.manifest.runtimes)
+        {
+            self.warnings.push(Warning::new(
+                WarningCode::OtherVersion,
+                format!(
+                    "The other computer has Node.js {there}, but this one has {here}. If something \
+                     does not start, install the libraries again."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn plan_folders(&mut self, found: &Target) {
+        let is_missing = |folder: &&String| {
+            matches!(found, Target::New) || matches!(is_folder(&self.target, folder), Ok(false))
+        };
+        self.folders = self
+            .manifest
+            .folders
+            .iter()
+            .filter(is_missing)
+            .cloned()
+            .collect();
+    }
+
     fn compare_project_file(&mut self, entry: &Entry) -> Result<()> {
         let Some(name) = entry.project_path() else {
             return Ok(());
@@ -947,15 +1096,8 @@ impl<'a> Planner<'a> {
             ));
             return Ok(());
         }
+        self.check_agent_roots(name)?;
         let path = self.target.join(name);
-        // Some systems ignore letter case, so compare without it.
-        let key = |p: &Path| PathBuf::from(collision_key(&p.to_string_lossy()));
-        let mut roots = self.roots.values().flatten();
-        if roots.any(|r| key(&path).starts_with(key(r))) {
-            return Err(Error::UnsafeBundle(format!(
-                "{name:?} would change the settings of a chat tool"
-            )));
-        }
         let here = if self.target.is_dir() {
             look(&self.target, name)?.map(|_| path)
         } else {
@@ -1011,16 +1153,30 @@ impl<'a> Planner<'a> {
 
     fn finish(self, creates_target: bool, code: CodePlan, repo: Option<RepoChange>) -> UnpackPlan {
         let runtimes = &self.manifest.runtimes;
+        // Not needed for packages that are brought over.
+        let has_modules = |install: &Install| {
+            let mut libraries = self.libraries.iter();
+            install.runtime == Runtime::Node
+                && libraries.any(|l| {
+                    let folder = l.path.strip_suffix("node_modules");
+                    folder.is_some_and(|f| f.trim_end_matches('/') == install.folder)
+                        && (l.is_written() || l.action == LibraryAction::AlreadyThere)
+                })
+        };
+        let installs = runtimes.installs.iter().filter(|i| !has_modules(i));
+        let installs = installs.cloned().collect();
         UnpackPlan {
             target: self.target,
             creates_target,
             branch: self.manifest.git.branch.clone(),
             code,
             files: self.files,
+            libraries: self.libraries,
+            folders: self.folders,
             chats: self.chats,
             required: runtimes.required.clone(),
             other_computer: runtimes.installed.clone(),
-            installs: runtimes.installs.clone(),
+            installs,
             missing_programs: runtime::missing(runtimes),
             warnings: self.warnings,
             writes: self.writes,

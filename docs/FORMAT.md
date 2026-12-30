@@ -1,4 +1,4 @@
-# The `.carryon` file format, version 1
+# The `.carryon` file format, version 2
 
 A `.carryon` file is a [tar](https://www.gnu.org/software/tar/manual/html_node/Standard.html)
 archive, compressed with [zstd](https://datatracker.ietf.org/doc/html/rfc8878), and encrypted with
@@ -40,7 +40,8 @@ age --decrypt project.carryon | zstd -d | tar -x
 | `git/unstaged.patch` | `unstaged-patch` | `git diff --binary --full-index` |
 | `files/<path>` | `untracked` | Files that Git neither tracks nor ignores |
 | `env/<path>` | `env` | `.env` and `.env.*` files that Git does not track |
-| `include/<path>` | `included` | Ignored files chosen with `--include` |
+| `include/<path>` | `included` | Other files that Git ignores |
+| `libraries/<path>` | `library` | Files of installed packages |
 | `agents/claude-code/sessions/<id>.jsonl` | `session` | A chat |
 | `agents/claude-code/sessions/<id>/subagents/…`, `…/tool-results/…` | `session` | Files that belong to a chat |
 | `agents/claude-code/sidechains/<id>/agent-….jsonl` | `session` | Subagent chats that are stored next to the chat |
@@ -53,9 +54,10 @@ Chats are stored exactly as they were. Paths in them are changed when unpacking.
 
 | Field | Meaning |
 |---|---|
-| `format_version` | `1`. A higher number is refused before anything else is read |
+| `format_version` | `2`. A higher number is refused before anything else is read |
 | `tool_version`, `created_at` | Who made it, and when |
 | `source.os` | `linux`, `macos`, or `windows` |
+| `source.arch` | The processor, such as `x86_64` or `aarch64` |
 | `source.path_style` | `unix` or `windows` |
 | `source.project_name`, `source.project_path` | The project folder on the first computer |
 | `git.head` | The current commit, or `null` without commits |
@@ -69,6 +71,9 @@ Chats are stored exactly as they were. Paths in them are changed when unpacking.
 | `agents[]` | `agent` is `claude-code` or `codex` |
 | `agents[].sessions[]` | `id`, `folder` in the project, and `entries`, the chat itself first |
 | `runtimes` | `required` and `installed` versions, and `installs`, the commands to suggest |
+| `libraries[]` | `path` of a library folder, and its `links` |
+| `libraries[].links[]` | `path` in the library folder, and `target`, relative to the folder of the link |
+| `folders` | Empty folders in the project |
 | `entries[]` | `path`, `kind`, `size`, `sha256`, and if needed `executable` and `modified` |
 
 Unknown fields are ignored. Unknown kinds and unknown chat tools are refused.
@@ -87,8 +92,17 @@ Names are checked when packing and when unpacking. A name is refused when it
 Two names may not be the same after ignoring letter case, the way accents are stored, and
 invisible characters that some systems ignore. A file may not also be the folder of another one.
 
+## Rules for libraries
+
+- The folder is named `node_modules`, `bower_components`, `Pods`, or `vendor`, and is not in
+  another library.
+- Everything in it has the kind `library`, and nothing of that kind is anywhere else.
+- A link target is any number of `..` followed by names. It has to lead to a place in the project
+  that follows the rules for names, so also not into `.git`.
+- The name of a link is not used by a file, and nothing is below it.
+
 ## Limits
 
-At most 200,000 files and 10 GiB before compression, unless the user allows more. The same limits
+At most 200,000 files, links, and empty folders, and 10 GiB before compression, unless the user allows more. The same limits
 apply to the files that come out of the Git history, which can be much larger. The manifest
 may have at most 128 MiB. A single line of a chat may have at most 256 MiB.

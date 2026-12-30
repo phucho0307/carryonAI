@@ -68,6 +68,10 @@ pub fn find(state: &StateDir, id: Option<&str>) -> Result<Undo> {
                     None => undo.deletes.push(path),
                 }
             }
+            Step::SwapLibrary(swap) => match swap.replaces {
+                true => undo.restores.push(swap.path.clone()),
+                false => undo.deletes.push(swap.path.clone()),
+            },
             Step::RemoveFile { base, place, .. } => undo.restores.push(base.join(place)),
             Step::CreateProject { .. } => undo.deletes_project = true,
             Step::UpdateRepo { .. } => undo.reverts_code = true,

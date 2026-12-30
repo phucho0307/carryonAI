@@ -17,6 +17,8 @@ pub(crate) struct Walk {
     pub files: Vec<Found>,
     /// Links, special files, and names that are not valid Unicode.
     pub skipped: Vec<String>,
+    /// Folders with nothing at all in them.
+    pub empty: Vec<String>,
 }
 
 /// Lists regular files below `dir`, never following links. `enter` decides
@@ -25,7 +27,9 @@ pub(crate) fn walk(dir: &Path, mut enter: impl FnMut(&Path, &str) -> bool) -> Re
     let mut out = Walk::default();
     let mut pending = vec![(dir.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
+        let mut is_empty = true;
         for entry in fs::read_dir(&dir).map_err(Error::io("read the folder", &dir))? {
+            is_empty = false;
             let entry = entry.map_err(Error::io("read the folder", &dir))?;
             let path = entry.path();
             let name = entry.file_name();
@@ -51,9 +55,13 @@ pub(crate) fn walk(dir: &Path, mut enter: impl FnMut(&Path, &str) -> bool) -> Re
                 out.skipped.push(relative);
             }
         }
+        if is_empty && !prefix.is_empty() {
+            out.empty.push(prefix.trim_end_matches('/').to_owned());
+        }
     }
     out.files.sort_by(|a, b| a.relative.cmp(&b.relative));
     out.skipped.sort();
+    out.empty.sort();
     Ok(out)
 }
 
@@ -67,8 +75,8 @@ pub(crate) fn changed_recently(modified: SystemTime) -> bool {
 }
 
 /// Finds out what is at a place below `base`, which must be a real folder.
-/// Fails when a link or a file is where a folder should be.
-pub(crate) fn look(base: &Path, relative: &str) -> Result<Option<Metadata>> {
+/// Fails when a link is in the way, or a file where a folder should be.
+fn find(base: &Path, relative: &str) -> Result<Option<Metadata>> {
     let mut path = base.to_path_buf();
     let mut parts = relative.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -81,15 +89,30 @@ pub(crate) fn look(base: &Path, relative: &str) -> Result<Option<Metadata>> {
         if metadata.is_symlink() {
             return Err(Error::LinkInTheWay(path));
         }
-        let last = parts.peek().is_none();
-        if last && metadata.is_file() {
+        if parts.peek().is_none() {
             return Ok(Some(metadata));
         }
-        if last || !metadata.is_dir() {
+        if !metadata.is_dir() {
             return Err(Error::InTheWay(path));
         }
     }
     Ok(None)
+}
+
+/// Looks for a file below `base`. Fails when something else is there.
+pub(crate) fn look(base: &Path, relative: &str) -> Result<Option<Metadata>> {
+    match find(base, relative)? {
+        Some(metadata) if !metadata.is_file() => Err(Error::InTheWay(base.join(relative))),
+        found => Ok(found),
+    }
+}
+
+/// Whether there is a folder below `base`. Fails when something else is there.
+pub(crate) fn is_folder(base: &Path, relative: &str) -> Result<bool> {
+    match find(base, relative)? {
+        Some(metadata) if !metadata.is_dir() => Err(Error::InTheWay(base.join(relative))),
+        found => Ok(found.is_some()),
+    }
 }
 
 /// Creates a folder, and any missing parents, that only the current user can

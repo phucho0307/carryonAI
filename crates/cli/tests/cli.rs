@@ -333,3 +333,32 @@ fn line_endings_follow_the_settings_of_each_computer() {
         assert_eq!(two.view(&[]), before);
     }
 }
+
+#[test]
+fn packs_everything_unless_asked_for_less() {
+    let lab = Lab::with_repo();
+    lab.libraries("1");
+    lab.write("ignored/data.db", "rows");
+    let scan = |args: &[&str]| text(&carryon(&lab, &[&["scan"], args].concat()));
+    let all = scan(&[]);
+    assert!(all.contains("ignored/data.db"), "{all}");
+    assert!(all.contains("Libraries\n  node_modules  "), "{all}");
+    let light = scan(&["--light"]);
+    assert!(!light.contains("data.db") && !light.contains("Libraries"));
+
+    let pack = |args: &[&str]| {
+        let usual = ["pack", "-o", "../x.carryon", "--force", "--yes"];
+        let args = [&usual[..], &["--passphrase-stdin"], args].concat();
+        let out = carryon_with_input(&lab, &args, PASSPHRASE);
+        assert!(out.status.success(), "{}", text(&out));
+        common::Bundle::open(&lab.base.join("x.carryon"), PASSPHRASE)
+    };
+    let everything = pack(&[]);
+    assert!(!everything.below("libraries/node_modules/").is_empty());
+    assert_eq!(everything.below("include/"), ["ignored/data.db"]);
+    let some = pack(&["--no-libraries"]);
+    assert!(some.below("libraries/").is_empty());
+    assert_eq!(some.below("include/"), ["ignored/data.db"]);
+    let little = pack(&["--light"]);
+    assert!(little.below("libraries/").is_empty() && little.below("include/").is_empty());
+}

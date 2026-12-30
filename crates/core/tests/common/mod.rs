@@ -100,6 +100,29 @@ impl Lab {
         self.git(&["rev-parse", "HEAD"])
     }
 
+    /// Installed packages like npm makes them, with links on Unix.
+    pub fn libraries(&self, version: &str) {
+        let index = format!("module.exports = {version}");
+        self.write("node_modules/vite/bin/vite.js", "#!/usr/bin/env node\n");
+        self.write("node_modules/vite/index.js", index);
+        self.write("node_modules/vite/.env", "SAMPLE=1");
+        self.write(&format!("node_modules/only-{version}/x.js"), version);
+        self.write("web/node_modules/a/index.js", "a");
+        self.write("packages/own/index.js", "own");
+        #[cfg(unix)]
+        for (target, path) in [
+            ("../vite/bin/vite.js", "node_modules/.bin/vite"),
+            ("../packages/own", "node_modules/own"),
+        ] {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::create_dir_all(self.path("node_modules/.bin")).unwrap();
+            let _ = fs::remove_file(self.path(path));
+            symlink(target, self.path(path)).unwrap();
+            let mode = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(self.path("node_modules/vite/bin/vite.js"), mode).unwrap();
+        }
+    }
+
     /// Pretends that `origin` was cloned from GitHub and has the current HEAD.
     pub fn pushed_remote(&self) {
         self.git(&[
@@ -154,7 +177,7 @@ impl Lab {
     }
 
     pub fn scan_at(&self, path: &Path) -> ScanReport {
-        scan(&ScanOptions::new(path, self.roots())).unwrap()
+        scan(&ScanOptions::light(path, self.roots())).unwrap()
     }
 
     /// Clones the project of another computer at the commit it has pushed.
@@ -252,8 +275,15 @@ impl Lab {
 
     pub fn pack_options(&self) -> PackOptions {
         PackOptions {
+            scan: ScanOptions::light(&self.project, self.roots()),
+            limits: Limits::default(),
+        }
+    }
+
+    /// Everything that makes the project the same on another computer.
+    pub fn full_options(&self) -> PackOptions {
+        PackOptions {
             scan: ScanOptions::new(&self.project, self.roots()),
-            full_history: false,
             limits: Limits::default(),
         }
     }

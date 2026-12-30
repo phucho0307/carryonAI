@@ -143,6 +143,25 @@ pub(crate) fn missing(runtimes: &Runtimes) -> Vec<String> {
     out
 }
 
+/// The main versions of Node.js there and here, if they are different. Some
+/// packages only work with the version that they were installed with.
+pub(crate) fn other_node(there: &Runtimes) -> Option<(String, String)> {
+    let main = |i: &Installed| {
+        let version = i.version.split('.').next().unwrap_or_default();
+        version
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    let there = there
+        .installed
+        .iter()
+        .find(|i| i.runtime == Runtime::Node)?;
+    let here = installed(Runtime::Node)?;
+    let (there, here) = (main(there), main(&here));
+    (there != here).then_some((there, here))
+}
+
 /// Looks for a program without running it.
 fn on_path(program: &str) -> bool {
     let endings: &[&str] = if cfg!(windows) {

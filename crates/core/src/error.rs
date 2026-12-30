@@ -41,7 +41,7 @@ pub enum Error {
     UnmergedFiles(String),
     #[error(
         "this is a shallow clone, so part of the history is missing here. \
-         Run 'git fetch --unshallow' first"
+         Run 'git fetch --unshallow' first, or pack with --light"
     )]
     ShallowRepository,
     #[error("'{0}' is not a valid file pattern")]
@@ -115,7 +115,7 @@ pub enum Error {
     InTheWay(PathBuf),
     #[error(
         "the repository at the remote does not have the commits that these changes build on. \
-         Push them from the other computer, or pack again with --full-history"
+         Push them from the other computer, or pack again without --light"
     )]
     RemoteLacksCommits,
     #[error("another {APP_NAME} command is running")]

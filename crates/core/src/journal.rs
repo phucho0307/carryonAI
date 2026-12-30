@@ -55,6 +55,7 @@ pub(crate) enum Step {
         private: bool,
     },
     WriteFile(WriteFile),
+    SwapLibrary(SwapLibrary),
     /// Used for a compressed chat that is replaced by a plain one.
     RemoveFile {
         base: PathBuf,
@@ -92,6 +93,18 @@ pub(crate) struct WriteFile {
     pub modified: Option<Timestamp>,
 }
 
+/// Puts a folder with installed packages in place. The old one is kept in the
+/// Git folder, because only a move on the same disk is quick and safe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SwapLibrary {
+    pub path: PathBuf,
+    /// A folder for this unpack in the Git folder.
+    pub work: PathBuf,
+    pub number: usize,
+    /// There was one before.
+    pub replaces: bool,
+}
+
 /// A copy of a file, in the folder of the unpack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Backup {
@@ -110,6 +123,9 @@ pub(crate) struct Contents {
     pub trees: Trees,
     /// Files that Git does not track, and its settings, with their hashes.
     pub files: Vec<(String, String)>,
+    /// Folders with installed packages.
+    #[serde(default)]
+    pub libraries: Vec<String>,
 }
 
 impl Journal {
@@ -173,7 +189,8 @@ impl Journal {
         let mut out = Vec::new();
         for step in &self.steps {
             match step {
-                Step::CreateDir { .. } => {}
+                // Like all installed packages, libraries do not count.
+                Step::CreateDir { .. } | Step::SwapLibrary(_) => {}
                 Step::WriteFile(write) => {
                     let known = [Some(&write.after), write.before.as_ref().map(|b| &b.sha256)];
                     let now = hash_at(&write.base, &write.place)?;
@@ -228,12 +245,25 @@ impl Journal {
 /// The project inside of its staging folder.
 pub(crate) const PROJECT: &str = "project";
 
+impl Journal {
+    /// Deletes backups that are not in the folder of the unpack.
+    pub fn forget(&self) {
+        for step in &self.steps {
+            if let Step::SwapLibrary(swap) = step {
+                let _ = remove_all(&swap.work);
+                swap.clean();
+            }
+        }
+    }
+}
+
 impl Step {
     /// Makes the change. A new project must be ready in its staging folder.
     pub fn run(&self, dir: &Path, id: &str) -> Result<()> {
         match self {
             Self::CreateDir { path, private } => create_dir(path, *private),
-            Self::WriteFile(write) => write.run(dir, id),
+            Self::WriteFile(write) => write.run(dir, id, true),
+            Self::SwapLibrary(swap) => swap.run(),
             Self::RemoveFile {
                 base,
                 place,
@@ -282,6 +312,7 @@ impl Step {
                 }
                 _ => Ok(()),
             },
+            Self::SwapLibrary(swap) => swap.revert(),
             Self::WriteFile(write) => {
                 let path = write.base.join(&write.place);
                 remove_all(&temporary(&path, id))?;
@@ -333,6 +364,63 @@ impl Step {
     }
 }
 
+impl SwapLibrary {
+    /// Where the new packages are prepared.
+    pub fn new_folder(&self) -> PathBuf {
+        self.work.join(format!("new-{}", self.number))
+    }
+
+    fn old_folder(&self) -> PathBuf {
+        self.work.join(format!("old-{}", self.number))
+    }
+
+    /// Exists while the new packages can be at their place. Without it, a crash
+    /// could make them look like the old ones.
+    fn marker(&self) -> PathBuf {
+        self.work.join(format!("swap-{}", self.number))
+    }
+
+    fn run(&self) -> Result<()> {
+        let marker = self.marker();
+        fs::create_dir(&marker).map_err(Error::io("create the folder", &marker))?;
+        if self.path.symlink_metadata().is_ok() {
+            move_folder(&self.path, &self.old_folder())?;
+        }
+        move_folder(&self.new_folder(), &self.path)
+    }
+
+    /// Works from what is there, so it can be run again after a crash.
+    fn revert(&self) -> Result<()> {
+        let (new, old, marker) = (self.new_folder(), self.old_folder(), self.marker());
+        if marker.exists() {
+            if !new.exists() && self.path.symlink_metadata().is_ok() {
+                move_folder(&self.path, &new)?;
+            }
+            // From here on, what is at the place is the old one.
+            fs::remove_dir(&marker).map_err(Error::io("delete", &marker))?;
+        }
+        if old.exists() {
+            move_folder(&old, &self.path)?;
+        }
+        remove_all(&new)?;
+        self.clean();
+        Ok(())
+    }
+
+    /// Deletes the folders in the Git folder when they are empty.
+    fn clean(&self) {
+        let _ = fs::remove_dir(&self.work);
+        let _ = self.work.parent().map(fs::remove_dir);
+    }
+}
+
+fn move_folder(from: &Path, to: &Path) -> Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(Error::InTheWay(to.to_path_buf()));
+    }
+    fs::rename(from, to).map_err(Error::io("move", from))
+}
+
 /// Whether a finished project is at its place. Until then, nobody else knows
 /// about it.
 fn is_moved(staging: &Path, path: &Path) -> bool {
@@ -378,6 +466,7 @@ fn place(
     path: &Path,
     id: &str,
     replace: bool,
+    sync: bool,
     finish: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<()> {
     let temp = temporary(path, id);
@@ -389,7 +478,7 @@ fn place(
         io::copy(&mut input, output)?;
         output.flush()?;
         finish(output)?;
-        output.sync_all()
+        if sync { output.sync_all() } else { Ok(()) }
     };
     write(&mut output).map_err(Error::io("write", path))?;
     drop(output);
@@ -399,7 +488,7 @@ fn place(
         temp.persist_noclobber(path)
     };
     moved.map_err(|e| Error::io("write", path)(e.error))?;
-    if let Some(parent) = path.parent() {
+    if sync && let Some(parent) = path.parent() {
         sync_dir(parent).map_err(Error::io("write", parent))?;
     }
     Ok(())
@@ -455,13 +544,15 @@ fn usual_mode(_: &Path) -> io::Result<u32> {
 }
 
 impl WriteFile {
-    pub fn run(&self, dir: &Path, id: &str) -> Result<()> {
+    /// `sync` waits until the file is safe on the disk. This is slow, and only
+    /// needed where a power cut could harm what was there before.
+    pub fn run(&self, dir: &Path, id: &str, sync: bool) -> Result<()> {
         let now = hash_at(&self.base, &self.place)?;
         if now.as_ref() != self.before.as_ref().map(|b| &b.sha256) {
             return Err(Error::ChangedSincePlan);
         }
         let mode = if self.private {
-            0o600
+            if self.executable { 0o700 } else { 0o600 }
         } else {
             let usual = usual_mode(dir).map_err(Error::io("write in", dir))?;
             // Whoever can read a program may also run it.
@@ -473,14 +564,21 @@ impl WriteFile {
                 }
         };
         let path = self.base.join(&self.place);
-        place(&dir.join(&self.source), &path, id, now.is_some(), |file| {
-            set_mode(file, mode)?;
-            // Chat tools sort by this. It must not be in the future.
-            match self.modified {
-                Some(time) => set_time(file, time.min(Timestamp::now())),
-                None => Ok(()),
-            }
-        })
+        place(
+            &dir.join(&self.source),
+            &path,
+            id,
+            now.is_some(),
+            sync,
+            |file| {
+                set_mode(file, mode)?;
+                // Chat tools sort by this. It must not be in the future.
+                match self.modified {
+                    Some(time) => set_time(file, time.min(Timestamp::now())),
+                    None => Ok(()),
+                }
+            },
+        )
     }
 }
 
@@ -516,7 +614,7 @@ impl Backup {
     }
 
     fn restore(&self, dir: &Path, path: &Path, id: &str) -> Result<()> {
-        place(&dir.join(&self.file), path, id, true, |file| {
+        place(&dir.join(&self.file), path, id, true, true, |file| {
             if let Some(mode) = self.mode {
                 set_mode(file, mode & 0o777)?;
             }
@@ -531,7 +629,12 @@ impl Backup {
 impl Contents {
     /// Records a project that was just made. `own` are the files that Git does
     /// not track.
-    pub fn record(git: &Git, trees: Trees, own: Vec<(String, String)>) -> Result<Self> {
+    pub fn record(
+        git: &Git,
+        trees: Trees,
+        own: Vec<(String, String)>,
+        libraries: Vec<String>,
+    ) -> Result<Self> {
         let mut files = own;
         for name in git_settings(git.root())? {
             let path = git.root().join(&name);
@@ -544,6 +647,7 @@ impl Contents {
             refs: git.refs()?,
             trees,
             files,
+            libraries,
         })
     }
 
@@ -580,6 +684,9 @@ impl Contents {
             known.insert(path.clone());
         }
         let found = walk(root, |_, name| {
+            if self.libraries.iter().any(|l| l == name) {
+                return false;
+            }
             let name = name.rsplit('/').next().unwrap_or_default();
             name != ".git" && !GENERATED.contains(&name)
         })?;
@@ -608,4 +715,64 @@ fn git_settings(root: &Path) -> Result<Vec<String>> {
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stops a swap, and then taking it back, after every single change.
+    #[test]
+    fn old_libraries_survive_a_crash_at_any_moment() {
+        for replaces in [true, false] {
+            for done in 0..=3 {
+                for undone in 0..=4 {
+                    let dir = tempfile::tempdir().unwrap();
+                    let swap = SwapLibrary {
+                        path: dir.path().join("node_modules"),
+                        work: dir.path().join("git/carryon/id"),
+                        number: 0,
+                        replaces,
+                    };
+                    let (new, old, marker) = (swap.new_folder(), swap.old_folder(), swap.marker());
+                    if replaces {
+                        fs::create_dir(&swap.path).unwrap();
+                        fs::write(swap.path.join("old"), "old").unwrap();
+                    }
+                    // Without new packages, it stopped before they were ready.
+                    if done > 0 {
+                        fs::create_dir_all(&new).unwrap();
+                        fs::write(new.join("new"), "new").unwrap();
+                        fs::create_dir(&marker).unwrap();
+                    }
+                    if done > 1 && replaces {
+                        fs::rename(&swap.path, &old).unwrap();
+                    }
+                    if done > 2 {
+                        fs::rename(&new, &swap.path).unwrap();
+                    }
+
+                    // The same order as in `revert`.
+                    if undone > 0 && marker.exists() && !new.exists() && swap.path.exists() {
+                        fs::rename(&swap.path, &new).unwrap();
+                    }
+                    if undone > 1 && marker.exists() {
+                        fs::remove_dir(&marker).unwrap();
+                    }
+                    if undone > 2 && old.exists() {
+                        fs::rename(&old, &swap.path).unwrap();
+                    }
+                    if undone > 3 {
+                        remove_all(&new).unwrap();
+                    }
+                    swap.revert().unwrap();
+                    swap.revert().unwrap();
+                    let state = format!("{replaces} {done} {undone}");
+                    assert_eq!(swap.path.join("old").exists(), replaces, "{state}");
+                    assert_eq!(swap.path.exists(), replaces, "{state}");
+                    assert!(!dir.path().join("git/carryon").exists(), "{state}");
+                }
+            }
+        }
+    }
 }

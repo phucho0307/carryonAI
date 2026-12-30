@@ -14,8 +14,9 @@ use crate::fsutil::{
 };
 use crate::git::Git;
 use crate::hash::hash_file;
-use crate::journal::{Backup, Contents, Journal, PROJECT, Step, WriteFile};
-use crate::manifest::{Commits, Entry, EntryKind, Manifest};
+use crate::journal::{Backup, Contents, Journal, PROJECT, Step, SwapLibrary, WriteFile};
+use crate::library;
+use crate::manifest::{Commits, Entry, EntryKind, Library, Manifest};
 use crate::pack::Limits;
 use crate::restore::{GitFiles, RepoChange, Trees};
 use crate::state::Locked;
@@ -70,6 +71,7 @@ impl UnpackPlan {
             staged: BTreeMap::new(),
             git_files: GitFiles::default(),
             backups: 0,
+            libraries: Vec::new(),
         };
         let result = work.run(bundle, progress);
         work.finish(&locked, result)
@@ -86,6 +88,8 @@ struct Work<'a> {
     staged: BTreeMap<String, Staged>,
     git_files: GitFiles,
     backups: usize,
+    /// Library folders, and where they are written first.
+    libraries: Vec<(Library, PathBuf)>,
 }
 
 impl Work<'_> {
@@ -100,7 +104,7 @@ impl Work<'_> {
         let mut rewritten = BTreeSet::new();
         match &target {
             Target::New if self.plan.options.code => {
-                self.create_project(progress)?;
+                self.create_project(bundle, progress)?;
                 writes.retain(|w| w.base != Base::Project);
             }
             Target::Repository(git) => {
@@ -130,7 +134,10 @@ impl Work<'_> {
         }
         let mut steps = Vec::from_iter(code);
         steps.extend(self.file_steps(&writes, &rewritten)?);
-        self.execute(steps, progress)?;
+        if let Target::Repository(git) = &target {
+            steps.extend(self.library_steps(git)?);
+        }
+        self.execute(steps, bundle, progress)?;
         go_on(progress, Stage::Finishing)
     }
 
@@ -264,8 +271,42 @@ impl Work<'_> {
         out
     }
 
+    fn written_libraries(&self) -> impl Iterator<Item = &Library> {
+        let planned = self.plan.libraries.iter().filter(|l| l.is_written());
+        planned.filter_map(|p| self.manifest.libraries.iter().find(|l| l.path == p.path))
+    }
+
+    /// Empty folders, and libraries that are swapped in at the end.
+    fn library_steps(&mut self, git: &Git) -> Result<Vec<Step>> {
+        let target = &self.plan.target;
+        let mut steps = Vec::new();
+        for folder in &self.plan.folders {
+            steps.extend(missing_dirs(&target.join(folder), false));
+        }
+        let libraries: Vec<Library> = self.written_libraries().cloned().collect();
+        if libraries.is_empty() {
+            return Ok(steps);
+        }
+        // On the same disk as the project, and out of sight for Git.
+        let git_dir = git.text("find its folder", &["rev-parse", "--absolute-git-dir"])?;
+        let work = Path::new(&git_dir).join("carryon").join(&self.id);
+        for (n, library) in libraries.into_iter().enumerate() {
+            let path = target.join(&library.path);
+            steps.extend(missing_dirs(path.parent().unwrap_or(target), false));
+            let step = SwapLibrary {
+                replaces: path.symlink_metadata().is_ok(),
+                path,
+                work: work.clone(),
+                number: n,
+            };
+            self.libraries.push((library, step.new_folder()));
+            steps.push(Step::SwapLibrary(step));
+        }
+        Ok(steps)
+    }
+
     /// Prepares a complete project next to the target, and moves it there.
-    fn create_project(&mut self, progress: Progress<'_>) -> Result<()> {
+    fn create_project(&mut self, bundle: &Bundle, progress: Progress<'_>) -> Result<()> {
         let target = self.plan.target.clone();
         let parent = target
             .parent()
@@ -327,11 +368,27 @@ impl Work<'_> {
                 step.run(&self.dir, &self.id)?;
             }
             let write = write_file(entry, staged, &project, place, None);
-            write.run(&self.dir, &self.id)?;
+            write.run(&self.dir, &self.id, entry.kind == EntryKind::Env)?;
             own.push((place.to_owned(), staged.sha256.clone()));
         }
 
-        let recorded = Contents::record(&git, trees, own)?;
+        for folder in &self.manifest.folders {
+            for step in missing_dirs(&project.join(folder), false) {
+                step.run(&self.dir, &self.id)?;
+            }
+        }
+        let mut places = Vec::new();
+        for library in self.written_libraries() {
+            let place = project.join(&library.path);
+            for step in missing_dirs(place.parent().unwrap_or(&project), false) {
+                step.run(&self.dir, &self.id)?;
+            }
+            places.push((library.clone(), place));
+        }
+        library::write(bundle, &places)?;
+        let libraries = places.into_iter().map(|(l, _)| l.path).collect();
+
+        let recorded = Contents::record(&git, trees, own, libraries)?;
         if let Some(Step::CreateProject { contents, .. }) = self.journal.steps.last_mut() {
             *contents = Some(recorded);
         }
@@ -414,10 +471,15 @@ impl Work<'_> {
         Backup::create(base, place, hash, &self.dir, self.backups)
     }
 
-    fn execute(&mut self, steps: Vec<Step>, progress: Progress<'_>) -> Result<()> {
+    fn execute(&mut self, steps: Vec<Step>, bundle: &Bundle, progress: Progress<'_>) -> Result<()> {
         let done = self.journal.steps.len();
         self.journal.steps.extend(steps);
         self.journal.save(&self.dir)?;
+        // The slow part comes first, while the target is still unchanged.
+        for (_, place) in &self.libraries {
+            create_private_dir(place.parent().unwrap_or(place))?;
+        }
+        library::write(bundle, &self.libraries)?;
         for step in &self.journal.steps[done..] {
             go_on(progress, Stage::Writing)?;
             step.run(&self.dir, &self.id)?;
@@ -430,6 +492,8 @@ impl Work<'_> {
         staged
             .filter(|e| self.staged.contains_key(&e.path))
             .filter_map(|e| e.project_path().map(str::to_owned))
+            .chain(self.written_libraries().map(|l| l.path.clone()))
+            .chain(self.plan.folders.iter().cloned())
             .collect()
     }
 

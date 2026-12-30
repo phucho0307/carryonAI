@@ -364,14 +364,14 @@ fn enforces_limits() {
 fn reports_versions_passphrases_and_damage() {
     let (lab, forge) = lab();
     let mut newer = copy(&forge);
-    newer.manifest = json!({"format_version": 2, "anything": "else"});
+    newer.manifest = json!({"format_version": 3, "anything": "else"});
     newer.save(&lab.bundle());
     let error = lab.open().unwrap_err();
     assert!(matches!(
         error,
         Error::NewerFormat {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         }
     ));
 
@@ -413,4 +413,99 @@ fn reports_versions_passphrases_and_damage() {
     .concat();
     fs::write(lab.bundle(), bad).unwrap();
     assert!(matches!(lab.open(), Err(Error::UnsafeBundle(_))));
+}
+
+#[test]
+fn refuses_dangerous_libraries() {
+    let lab = Lab::with_repo();
+    lab.libraries("1");
+    let good = Forge::from(&lab.pack_with(&lab.full_options()));
+    good.save(&lab.bundle());
+    lab.open().unwrap();
+    let library = |path: &str, links: Value| json!({"path": path, "links": links});
+    let link = |path: &str, target: &str| json!([{"path": path, "target": target}]);
+
+    for (value, expected) in [
+        (library(".claude", json!([])), "not a folder for libraries"),
+        (library("src", json!([])), "not a folder for libraries"),
+        (
+            library("NODE_MODULES", json!([])),
+            "not a folder for libraries",
+        ),
+        (library("../node_modules", json!([])), "folder name"),
+        (library("node_modules", json!([])), "appears twice"),
+        (
+            library("node_modules/a/node_modules", json!([])),
+            "does not belong",
+        ),
+        (
+            library("x/node_modules", link("a", "/etc")),
+            "out of the project",
+        ),
+        (
+            library("x/node_modules", link("a", "../../../a")),
+            "out of the project",
+        ),
+        (
+            library("x/node_modules", link("a", "../../.git/hooks")),
+            "out of the project",
+        ),
+        (
+            library("x/node_modules", link("a", "b/../../../..")),
+            "out of the project",
+        ),
+        (library("x/node_modules", link("../a", "b")), "link name"),
+        (library("x/node_modules", link(".git", "b")), "link name"),
+    ] {
+        let mut forge = copy(&good);
+        let libraries = forge.manifest["libraries"].as_array_mut().unwrap();
+        libraries.push(value);
+        assert_refused(&lab, &forge, expected);
+    }
+
+    // Nothing can be written through a link, or replace one.
+    for path in ["vite", "vite/index.js", "VITE"] {
+        let mut forge = copy(&good);
+        forge.manifest["libraries"][0]["links"] = link(path, "../packages");
+        forge.save(&lab.bundle());
+        let reason = refusal(&lab);
+        let known = ["both a file and a folder", "want to be"];
+        assert!(known.iter().any(|k| reason.contains(k)), "{reason}");
+    }
+    // A library holds nothing that is shown as something else, and the other
+    // way round.
+    for (name, kind) in [
+        ("include/node_modules/evil.js", "included"),
+        ("env/node_modules/.env", "env"),
+        ("files/node_modules/evil.js", "untracked"),
+        ("libraries/evil.js", "library"),
+        ("libraries/.vscode/tasks.json", "library"),
+    ] {
+        let mut forge = copy(&good);
+        forge.add(name, kind, b"x");
+        assert_refused(&lab, &forge, "does not belong");
+    }
+    let mut forge = copy(&good);
+    let login = "libraries/node_modules/a/.credentials.json";
+    forge.add(login, "library", b"x");
+    assert_refused(&lab, &forge, "wrong place");
+    for folder in [
+        "../x",
+        "/x",
+        ".git/hooks",
+        "node_modules",
+        "node_modules/new",
+        "a//b",
+    ] {
+        let mut forge = copy(&good);
+        forge.manifest["folders"] = json!([folder]);
+        forge.save(&lab.bundle());
+        refusal(&lab);
+    }
+    // Links count too.
+    let links = (0..200_000).map(|n| json!({"path": format!("l{n}"), "target": "x"}));
+    let mut forge = copy(&good);
+    forge.manifest["libraries"][0]["links"] = links.collect();
+    forge.save(&lab.bundle());
+    assert!(matches!(lab.open(), Err(Error::TooManyEntries { .. })));
 }

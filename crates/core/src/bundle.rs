@@ -153,9 +153,9 @@ fn parse(json: &[u8], limits: Limits) -> Result<Manifest> {
         });
     }
     let manifest: Manifest = serde_json::from_slice(json).map_err(broken)?;
-    if manifest.entries.len() > limits.entries {
+    if manifest.count() > limits.entries {
         return Err(Error::TooManyEntries {
-            found: manifest.entries.len(),
+            found: manifest.count(),
             limit: limits.entries,
         });
     }

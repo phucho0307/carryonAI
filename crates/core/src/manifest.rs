@@ -7,15 +7,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::agent::{AgentKind, valid_memory_entry};
-use crate::entry_path;
+use crate::entry_path::{self, collision_key};
 use crate::envfiles::is_env_name;
 use crate::git::Remote;
+use crate::library::{self, is_library_folder};
 use crate::paths::PathStyle;
 use crate::remote;
 use crate::runtime::{Runtimes, is_known_install};
 use crate::select::is_login_name;
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const MANIFEST_NAME: &str = "manifest.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,12 @@ pub struct Manifest {
     pub git: GitInfo,
     pub agents: Vec<AgentInfo>,
     pub runtimes: Runtimes,
+    /// Folders with installed packages.
+    #[serde(default)]
+    pub libraries: Vec<Library>,
+    /// Folders in the project that are empty.
+    #[serde(default)]
+    pub folders: Vec<String>,
     /// Every other file in the bundle, in the order they are stored.
     pub entries: Vec<Entry>,
 }
@@ -34,6 +41,9 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub os: String,
+    /// The kind of processor, such as `aarch64`.
+    #[serde(default)]
+    pub arch: String,
     pub path_style: PathStyle,
     pub project_name: String,
     pub project_path: String,
@@ -80,6 +90,24 @@ pub enum Commits {
     Full,
 }
 
+/// A folder with installed packages, such as `web/node_modules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Library {
+    pub path: String,
+    /// Links are only allowed here. They are listed instead of stored, and
+    /// always lead to a place in the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Link {
+    /// Location in the library folder.
+    pub path: String,
+    /// Relative to the folder that the link is in.
+    pub target: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub agent: AgentKind,
@@ -116,8 +144,10 @@ pub enum EntryKind {
     UnstagedPatch,
     Untracked,
     Env,
-    /// Asked for with `--include`.
+    /// Any other file, which Git ignores.
     Included,
+    /// Part of an installed package.
+    Library,
     Session,
     Memory,
 }
@@ -133,6 +163,7 @@ impl EntryKind {
             Self::Untracked => Some("files/"),
             Self::Env => Some("env/"),
             Self::Included => Some("include/"),
+            Self::Library => Some("libraries/"),
             _ => None,
         }
     }
@@ -195,6 +226,26 @@ impl Manifest {
         })
     }
 
+    /// The files of a library folder, with their location in it.
+    pub(crate) fn library_files<'a>(
+        &'a self,
+        library: &'a Library,
+    ) -> impl Iterator<Item = (&'a str, &'a Entry)> {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Library)
+            .filter_map(|e| {
+                let place = e.project_path()?.strip_prefix(library.path.as_str())?;
+                Some((place.strip_prefix('/')?, e))
+            })
+    }
+
+    /// Everything that is made on disk when unpacking.
+    pub(crate) fn count(&self) -> usize {
+        let links = self.libraries.iter().map(|l| l.links.len() + 1);
+        self.entries.len() + self.folders.len() + links.sum::<usize>()
+    }
+
     /// There are staged or unstaged changes to tracked files.
     pub fn has_changes(&self) -> bool {
         self.has(STAGED_PATCH) || self.has(UNSTAGED_PATCH)
@@ -206,11 +257,31 @@ impl Manifest {
 
     fn check_entries(&self) -> Check {
         let mut stored = BTreeSet::new();
-        let mut placed = BTreeSet::new();
+        // Whether each place in the project belongs to a library.
+        let mut placed = BTreeMap::new();
+        let mut libraries = BTreeSet::new();
+        for Library { path, links } in &self.libraries {
+            entry_path::check(path).map_err(|e| format!("the folder name {path:?} {e}"))?;
+            require(
+                is_library_folder(path) && libraries.insert(collision_key(path)),
+                || format!("{path:?} is not a folder for libraries, or appears twice"),
+            )?;
+            for link in links {
+                let place = format!("{path}/{}", link.path);
+                entry_path::check(&place).map_err(|e| format!("the link name {place:?} {e}"))?;
+                require(
+                    library::link_destination(&place, &link.target).is_some(),
+                    || format!("the link {place:?} leads out of the project"),
+                )?;
+                require(placed.insert(collision_key(&place), true).is_none(), || {
+                    format!("{place:?} appears twice")
+                })?;
+            }
+        }
         for entry in &self.entries {
             let path = &entry.path;
             entry_path::check(path).map_err(|e| format!("the file name {path:?} {e}"))?;
-            require(stored.insert(entry_path::collision_key(path)), || {
+            require(stored.insert(collision_key(path)), || {
                 format!("{path:?} appears twice")
             })?;
             require(
@@ -230,23 +301,42 @@ impl Manifest {
                     place.is_some_and(|p| !is_login_name(p))
                         && is_env == (entry.kind == EntryKind::Env)
                 }
+                EntryKind::Library => entry.project_path().is_some_and(|p| !is_login_name(p)),
             };
             require(expected, || format!("{path:?} is in the wrong place"))?;
             if let Some(place) = entry.project_path() {
-                require(placed.insert(entry_path::collision_key(place)), || {
+                let is_library = entry.kind == EntryKind::Library;
+                let before = placed.insert(collision_key(place), is_library);
+                require(before.is_none(), || {
                     format!("two files want to be {place:?}")
                 })?;
             }
         }
-        // A file cannot also be a folder.
-        for place in &placed {
+        let mut folders = BTreeSet::new();
+        for folder in &self.folders {
+            entry_path::check(folder).map_err(|e| format!("the folder name {folder:?} {e}"))?;
+            let key = collision_key(folder);
+            let is_new = !placed.contains_key(&key) && !libraries.contains(&key);
+            require(is_new && folders.insert(key), || {
+                format!("the folder {folder:?} appears twice")
+            })?;
+        }
+        // A file or a link cannot also be a folder, and a library folder holds
+        // nothing else.
+        let folders = folders.iter().chain(&libraries).map(|f| (f, false));
+        for (place, is_library) in placed.iter().map(|(p, l)| (p, *l)).chain(folders) {
+            let mut inside = !is_library && libraries.contains(place) && placed.contains_key(place);
             let mut parent = place.as_str();
             while let Some((folder, _)) = parent.rsplit_once('/') {
-                require(!placed.contains(folder), || {
+                require(!placed.contains_key(folder), || {
                     format!("{folder:?} is both a file and a folder")
                 })?;
+                inside = inside || libraries.contains(folder);
                 parent = folder;
             }
+            require(inside == is_library, || {
+                format!("{place:?} does not belong in or outside of its library folder")
+            })?;
         }
         Ok(())
     }

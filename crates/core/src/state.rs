@@ -152,7 +152,8 @@ impl Locked {
     /// Deletes the oldest backups.
     pub fn prune(&self) -> Result<()> {
         let journals = self.journals()?;
-        for (dir, _) in journals.iter().rev().skip(KEPT) {
+        for (dir, journal) in journals.iter().rev().skip(KEPT) {
+            journal.forget();
             remove_all(dir)?;
         }
         Ok(())

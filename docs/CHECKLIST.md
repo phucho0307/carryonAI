@@ -8,8 +8,8 @@ that is on GitHub, not your most important one. It takes about 15 minutes.
 1. [ ] In the project, start `claude`, tell it "remember the word pineapple", and close it. If you
    use Codex, do the same there.
 2. [ ] Change one file without committing, and make one commit without pushing.
-3. [ ] Run `carryon scan`. It shows the chat, the change, the commit, and the names of your env
-   files, but none of their values.
+3. [ ] Run `carryon scan`. It shows the chat, the change, the commit, your libraries, and the names
+   of your env files, but none of their values.
 4. [ ] Run `carryon pack` and write the passphrase down.
 5. [ ] Move the `.carryon` file to laptop B.
 
@@ -19,7 +19,8 @@ that is on GitHub, not your most important one. It takes about 15 minutes.
    folder does not exist.
 7. [ ] Run the same without `--dry-run` and answer `y`.
 8. [ ] In the new folder, `git status` and `git log` show the change and the commit from step 2.
-9. [ ] The app starts, so the env values arrived.
+9. [ ] The app starts without installing anything, so the libraries and the env values arrived. This
+   needs the same kind of computer. If not, run the install command that was shown first.
 10. [ ] Run the `claude --resume …` line that was shown. Ask "which word did I tell you?". It says
     pineapple. **This is the most important step.**
 11. [ ] It asks for permission as usual, and did not take over a more open mode from laptop A.
@@ -39,6 +40,7 @@ If a step fails, write down the step, both systems, and the versions from `claud
 - Real accounts, and the interactive screens of both tools
 - Chats with subagents, saved tool results, and memory
 - Old and compressed Codex chats
+- Libraries on macOS and Windows, and between Macs with different processors
 - Large projects, Git LFS, and projects with Windows line endings
 - Passphrase questions in the usual terminals on macOS and Windows
 - `git clone` with your own way to log in

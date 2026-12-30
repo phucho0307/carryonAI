@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::agent::{AgentRoots, Discovery};
 use crate::envfiles::{ProjectFile, is_env_name};
 use crate::git::{Git, GitState};
+use crate::library::LibraryFolder;
 use crate::project::Project;
 use crate::runtime::{self, Runtimes};
 use crate::select::{Request, select};
@@ -22,18 +23,38 @@ pub struct ScanOptions {
     pub env: bool,
     /// Include chats.
     pub sessions: bool,
+    /// Include installed packages, such as `node_modules`.
+    pub libraries: bool,
+    /// Include every other file that Git ignores, and empty folders.
+    pub ignored: bool,
+    /// Include every branch and tag, not only unpushed commits.
+    pub full_history: bool,
     /// Patterns for ignored files to include as well.
     pub include: Vec<String>,
 }
 
 impl ScanOptions {
+    /// Everything that makes the project the same on the other computer.
     pub fn new(path: impl Into<PathBuf>, agents: AgentRoots) -> Self {
         Self {
             path: path.into(),
             agents,
             env: true,
             sessions: true,
+            libraries: true,
+            ignored: true,
+            full_history: true,
             include: Vec::new(),
+        }
+    }
+
+    /// Only what cannot be downloaded or built again.
+    pub fn light(path: impl Into<PathBuf>, agents: AgentRoots) -> Self {
+        Self {
+            libraries: false,
+            ignored: false,
+            full_history: false,
+            ..Self::new(path, agents)
         }
     }
 }
@@ -48,7 +69,12 @@ pub struct ScanReport {
     pub untracked_files: Vec<ProjectFile>,
     /// Names and sizes only.
     pub env_files: Vec<ProjectFile>,
+    /// Files that Git ignores.
     pub included_files: Vec<ProjectFile>,
+    pub libraries: Vec<LibraryFolder>,
+    pub empty_folders: Vec<String>,
+    /// Every branch and tag is included.
+    pub full_history: bool,
     pub runtimes: Runtimes,
     /// Total before compression.
     pub estimated_size: u64,
@@ -105,7 +131,10 @@ pub(crate) fn scan_project(
         &Request {
             tracked: &tracked,
             untracked,
+            nested: state.as_ref().map_or(&[][..], |s| &s.nested),
             env: options.env,
+            ignored: options.ignored,
+            libraries: options.libraries,
             include: &options.include,
         },
     )?;
@@ -113,10 +142,14 @@ pub(crate) fn scan_project(
 
     let files = [&selected.untracked, &selected.env, &selected.included];
     let mut estimated_size = agents.iter().map(Discovery::size).sum::<u64>()
-        + files.into_iter().flatten().map(|f| f.size).sum::<u64>();
+        + files.into_iter().flatten().map(|f| f.size).sum::<u64>()
+        + selected.libraries.iter().map(|l| l.size).sum::<u64>();
+    let full_history = options.full_history || state.as_ref().is_some_and(|s| s.remote.is_none());
     let mut known = tracked;
     if let Some(state) = &state {
-        warnings.extend(state.warnings.iter().cloned());
+        let covered = |w: &&Warning| full_history && w.code == WarningCode::OtherBranchesUnpushed;
+        let open = state.warnings.iter().filter(|w| !covered(w));
+        warnings.extend(open.cloned());
         let changed: BTreeSet<&String> = state.staged.iter().chain(&state.unstaged).collect();
         let env_changes: Vec<String> = changed
             .into_iter()
@@ -149,7 +182,10 @@ pub(crate) fn scan_project(
                 ),
             ));
         }
-        estimated_size += state.commits_size;
+        estimated_size += match git {
+            Some(git) if full_history => git.history_size()?,
+            _ => state.commits_size,
+        };
         known.extend(state.untracked.iter().cloned());
     } else {
         known = selected.seen;
@@ -163,6 +199,9 @@ pub(crate) fn scan_project(
         untracked_files: selected.untracked,
         env_files: selected.env,
         included_files: selected.included,
+        libraries: selected.libraries,
+        empty_folders: selected.folders,
+        full_history,
         runtimes,
         estimated_size,
         warnings,

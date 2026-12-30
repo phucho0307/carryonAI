@@ -15,6 +15,7 @@ pub mod git;
 mod hash;
 mod journal;
 mod jsonl;
+pub mod library;
 pub mod manifest;
 pub mod pack;
 pub mod passphrase;

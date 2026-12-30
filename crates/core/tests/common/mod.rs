@@ -167,6 +167,55 @@ impl Lab {
         target
     }
 
+    /// Everything on this computer, except what carryon and Git keep to
+    /// themselves. Includes the state of each repository in `repos`.
+    pub fn view(&self, repos: &[&Path]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut pending = vec![self.base.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path == self.bundle() {
+                    continue;
+                }
+                let name = path.strip_prefix(&self.base).unwrap();
+                let metadata = path.symlink_metadata().unwrap();
+                let mode = mode(&metadata);
+                let text = if metadata.is_dir() {
+                    if path.ends_with(".git") || path == self.state() {
+                        continue;
+                    }
+                    pending.push(path.clone());
+                    "folder".to_owned()
+                } else if metadata.is_file() {
+                    sha2_hex(&fs::read(&path).unwrap())
+                } else {
+                    format!("{:?}", fs::read_link(&path).unwrap())
+                };
+                let name = name.to_str().unwrap().replace('\\', "/");
+                out.insert(name, format!("{mode:o} {text}"));
+            }
+        }
+        for repo in repos {
+            for args in [
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--untracked-files=all",
+                ][..],
+                &["for-each-ref"],
+                &["diff", "--binary"],
+                &["diff", "--binary", "--cached"],
+                &["config", "--local", "--list"],
+            ] {
+                let name = format!("{} {args:?}", repo.display());
+                out.insert(name, self.git_in(repo, args));
+            }
+        }
+        out
+    }
+
     /// Copies the bundle of another computer here.
     pub fn receive(&self, other: &Self) {
         fs::copy(other.bundle(), self.bundle()).unwrap();
@@ -377,6 +426,16 @@ impl Forge {
     pub fn save(&self, path: &Path) {
         encrypt(path, &zstd::encode_all(&self.tar()[..], 0).unwrap());
     }
+}
+
+#[cfg(unix)]
+pub fn mode(metadata: &fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777
+}
+
+#[cfg(not(unix))]
+pub fn mode(_: &fs::Metadata) -> u32 {
+    0
 }
 
 pub fn sha2_hex(data: &[u8]) -> String {

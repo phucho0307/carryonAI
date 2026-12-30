@@ -45,3 +45,7 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<String> {
     while input.read(&mut buffer)? > 0 {}
     Ok(input.finish().1)
 }
+
+pub(crate) fn hash_text(text: &str) -> String {
+    hex(&Sha256::digest(text.as_bytes()))
+}

@@ -1,5 +1,4 @@
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use carryon_core::Error;
@@ -8,11 +7,11 @@ use carryon_core::passphrase::Passphrase;
 use crate::output::clean;
 
 /// Asks before anything is written. Only a clear yes counts.
-pub fn confirm(out: &mut impl Write, path: &Path) -> Result<bool> {
+pub fn confirm(out: &mut impl Write, question: &str) -> Result<bool> {
     if !io::stdin().is_terminal() {
         bail!("this needs an answer in a terminal. Add --yes to run it from a script");
     }
-    write!(out, "\nCreate {}? [y/N] ", clean(&path.to_string_lossy()))?;
+    write!(out, "\n{} [y/N] ", clean(question))?;
     out.flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;

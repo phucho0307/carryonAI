@@ -1,7 +1,9 @@
 #[path = "../../core/tests/common/mod.rs"]
 mod common;
 
+use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use common::{Bundle, CHAT_SECRET, ENV_SECRET, Lab, PASSPHRASE};
@@ -22,6 +24,8 @@ fn carryon_with_input(lab: &Lab, args: &[&str], input: &str) -> Output {
         .env("CLAUDE_CONFIG_DIR", lab.claude())
         .env("CODEX_HOME", lab.codex())
         .env("CARRYON_STATE_DIR", lab.state())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", lab.base.join("gitconfig"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -170,4 +174,116 @@ fn unpack_dry_run_shows_the_plan_without_secrets() {
     let out = carryon_with_input(&two, &args, "a wrong passphrase");
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out).contains("passphrase is wrong"));
+}
+
+#[test]
+fn unpacks_with_a_clone_and_takes_it_back() {
+    let one = full_lab();
+    let server = one.base.join("server.git");
+    let paths = [one.project.to_str().unwrap(), server.to_str().unwrap()];
+    one.git_in(
+        &one.base,
+        &[&["clone", "-q", "--bare"][..], &paths].concat(),
+    );
+    one.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "ssh://git@example.invalid/a/b.git",
+    ]);
+    one.commit("not pushed");
+    one.write("README.md", "changed\n");
+    one.write("new.txt", "new");
+    one.write("package-lock.json", "{}");
+    one.pack();
+
+    // Instead of a network connection, this serves the folder from above.
+    let two = Lab::new();
+    two.receive(&one);
+    let ssh = two.base.join("fake-ssh");
+    let served = server.to_str().unwrap().replace('\\', "/");
+    fs::write(&ssh, format!("exec git upload-pack '{served}'\n")).unwrap();
+    let ssh = ssh.to_str().unwrap().replace('\\', "/");
+    let config = format!(
+        "[core]\n\tsshCommand = \"sh '{ssh}'\"\n\tautocrlf = false\n[ssh]\n\tvariant = ssh\n\
+         [safe]\n\tdirectory = *\n"
+    );
+    fs::write(two.base.join("gitconfig"), config).unwrap();
+
+    let before = two.view(&[]);
+    let args = [
+        "unpack",
+        "../out.carryon",
+        "--to",
+        "../new",
+        "--yes",
+        "--passphrase-stdin",
+    ];
+    let out = carryon_with_input(&two, &args, PASSPHRASE);
+    let shown = text(&out);
+    assert!(out.status.success(), "{shown}");
+    assert_no_secrets(&shown);
+    let claude = format!("claude --resume {A}");
+    let codex = format!("codex resume {B}");
+    for expected in ["Cloning", "npm ci", &claude, &codex, "carryon undo "] {
+        assert!(shown.contains(expected), "{expected} missing in:\n{shown}");
+    }
+    let target = two.base.join("new");
+    let code = |lab: &Lab, dir: &Path| {
+        let git = |args: &[&str]| lab.git_in(dir, args);
+        [
+            git(&["status", "--porcelain=v2"]),
+            git(&["diff"]),
+            git(&["log", "--oneline"]),
+        ]
+    };
+    assert_eq!(code(&one, &one.project), code(&two, &target));
+    assert_eq!(
+        fs::read(one.path(".env")).unwrap(),
+        fs::read(target.join(".env")).unwrap()
+    );
+
+    let again = text(&carryon_with_input(&two, &args, PASSPHRASE));
+    assert!(again.contains("nothing to change"), "{again}");
+
+    // Without a terminal there is nobody to ask.
+    assert_eq!(carryon(&two, &["undo"]).status.code(), Some(1));
+    assert!(target.exists());
+    let out = carryon(&two, &["undo", "--yes"]);
+    let shown = text(&out);
+    assert!(out.status.success(), "{shown}");
+    assert_no_secrets(&shown);
+    assert_eq!(two.view(&[]), before);
+    let shown = text(&carryon(&two, &["undo", "--yes"]));
+    assert!(shown.contains("nothing to undo"), "{shown}");
+}
+
+#[test]
+fn a_failed_clone_changes_nothing() {
+    let one = full_lab();
+    one.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "ssh://git@example.invalid/a/b.git",
+    ]);
+    one.pack();
+    let two = Lab::new();
+    two.receive(&one);
+    let config = "[core]\n\tsshCommand = false\n[ssh]\n\tvariant = ssh\n";
+    fs::write(two.base.join("gitconfig"), config).unwrap();
+    let before = two.view(&[]);
+    let args = [
+        "unpack",
+        "../out.carryon",
+        "--to",
+        "../a/b",
+        "--yes",
+        "--passphrase-stdin",
+    ];
+    let out = carryon_with_input(&two, &args, PASSPHRASE);
+    let shown = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("everything is as it was before"), "{shown}");
+    assert_eq!(two.view(&[]), before);
 }

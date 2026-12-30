@@ -13,7 +13,7 @@ use carryon_core::passphrase::Passphrase;
 use carryon_core::scan::{ScanOptions, scan};
 use carryon_core::state::StateDir;
 use carryon_core::unpack::{self, UnpackOptions};
-use carryon_core::{APP_NAME, Error};
+use carryon_core::{APP_NAME, Error, undo};
 use clap::{Args, Parser, Subcommand};
 
 /// Move your AI chats, unfinished code, and env files to another computer.
@@ -39,6 +39,14 @@ enum Command {
     Pack(PackArguments),
     /// Bring the contents of a file into a project folder on this computer.
     Unpack(UnpackArguments),
+    /// Take back the last unpack.
+    Undo {
+        /// Take back this one instead. Its name was shown after unpacking.
+        id: Option<String>,
+        /// Do not ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 #[derive(Args)]
@@ -143,6 +151,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Pack(arguments) => pack(&mut out, arguments)?,
         Command::Unpack(arguments) => unpack(&mut out, arguments)?,
+        Command::Undo { id, yes } => undo(&mut out, id.as_deref(), yes)?,
     }
     Ok(())
 }
@@ -179,7 +188,42 @@ fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<()> {
         writeln!(out, "\nNothing was changed.")?;
         return Ok(());
     }
-    bail!("only --dry-run works so far")
+    if plan.is_empty() {
+        writeln!(out, "\nThere is nothing to change.")?;
+        return Ok(());
+    }
+    if !arguments.yes && !prompt::confirm(out, "Make these changes?")? {
+        writeln!(out, "Nothing was changed.")?;
+        return Ok(());
+    }
+
+    writeln!(out)?;
+    let mut last = None;
+    let id = plan.apply(&bundle, &mut |stage| {
+        if last.replace(stage) != Some(stage) {
+            // The work goes on, even when nobody is reading any more.
+            let _ = writeln!(out, "{}", output::stage(stage));
+        }
+        true
+    });
+    let id = id.map_err(|e| match e {
+        Error::RollbackFailed { .. } | Error::Busy | Error::Interrupted => e.into(),
+        e => anyhow!(e).context("unpacking stopped, and everything is as it was before"),
+    })?;
+    output::unpacked(out, &plan, &id)?;
+    Ok(())
+}
+
+fn undo(out: &mut impl Write, id: Option<&str>, yes: bool) -> Result<()> {
+    let undo = undo::find(&StateDir::from_env()?, id)?;
+    output::undo_plan(out, &undo)?;
+    if !yes && !prompt::confirm(out, "Put this back?")? {
+        writeln!(out, "Nothing was changed.")?;
+        return Ok(());
+    }
+    undo.run()?;
+    writeln!(out, "\nEverything is as it was before the unpack.")?;
+    Ok(())
 }
 
 fn pack(out: &mut impl Write, arguments: PackArguments) -> Result<()> {
@@ -201,7 +245,7 @@ fn pack(out: &mut impl Write, arguments: PackArguments) -> Result<()> {
             e => e.into(),
         })?;
     output::plan(out, &plan)?;
-    if !arguments.yes && !prompt::confirm(out, &path)? {
+    if !arguments.yes && !prompt::confirm(out, &format!("Create {}?", path.display()))? {
         writeln!(out, "Nothing was written.")?;
         return Ok(());
     }

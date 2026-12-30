@@ -1,14 +1,17 @@
 use std::io::{self, Write};
 
-use carryon_core::agent::{Discovery, Session};
+use carryon_core::agent::{AgentKind, Discovery, Session};
+use carryon_core::apply::Stage;
 use carryon_core::envfiles::ProjectFile;
 use carryon_core::git::GitState;
 use carryon_core::manifest::{EntryKind, Manifest};
 use carryon_core::pack::{PackPlan, PackReport};
 use carryon_core::runtime::{Runtime, Runtimes};
 use carryon_core::scan::ScanReport;
+use carryon_core::undo::Undo;
 use carryon_core::unpack::{ChatAction, CodePlan, FileAction, UnpackPlan};
 use carryon_core::warning::Warning;
+use carryon_core::{APP_NAME, BUNDLE_EXTENSION};
 
 const SHOWN: usize = 10;
 
@@ -193,6 +196,80 @@ pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan)
         writeln!(out, "  Not found on this computer: {}", name(&missing))?;
     }
     warnings(out, &plan.warnings)
+}
+
+pub fn stage(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Preparing => "Checking the changes...",
+        Stage::Cloning => "Cloning the repository...",
+        Stage::Writing => "Putting everything in place...",
+        Stage::Finishing => "Finishing...",
+    }
+}
+
+/// What to do after an unpack.
+pub fn unpacked(out: &mut impl Write, plan: &UnpackPlan, id: &str) -> io::Result<()> {
+    writeln!(out, "\nDone. Everything is in:")?;
+    writeln!(out, "  {}", name(&plan.target.to_string_lossy()))?;
+    if !plan.installs.is_empty() {
+        writeln!(out, "\nInstall what the project needs. Run in that folder:")?;
+        for install in &plan.installs {
+            let folder = match install.folder.as_str() {
+                "" => String::new(),
+                folder => format!("   (in {})", name(folder)),
+            };
+            writeln!(out, "  {}{folder}", name(&install.command.join(" ")))?;
+        }
+    }
+    if !plan.chats.is_empty() {
+        writeln!(out, "\nContinue a chat. Run in that folder:")?;
+        for chat in plan.chats.iter().take(SHOWN) {
+            let command = match chat.agent {
+                AgentKind::ClaudeCode => "claude --resume",
+                AgentKind::Codex => "codex resume",
+            };
+            let folder = match chat.folder.as_str() {
+                "" => String::new(),
+                folder => format!("   (in {})", name(folder)),
+            };
+            writeln!(out, "  {command} {}{folder}", chat.resume_id())?;
+        }
+        if plan.chats.len() > SHOWN {
+            writeln!(out, "  and {} more", plan.chats.len() - SHOWN)?;
+        }
+    }
+    writeln!(out, "\nTo take everything back:\n  {APP_NAME} undo {id}")?;
+    writeln!(
+        out,
+        "\nThe .{BUNDLE_EXTENSION} file still holds your chats and env values. Delete it when you \
+         no longer need it."
+    )
+}
+
+/// What an undo will change.
+pub fn undo_plan(out: &mut impl Write, undo: &Undo) -> io::Result<()> {
+    let made = undo.created_at.strftime("%Y-%m-%d %H:%M UTC");
+    let target = name(&undo.target.to_string_lossy());
+    writeln!(out, "Unpacked {made} into {target}")?;
+    if undo.interrupted {
+        writeln!(out, "It was interrupted, so it may be only partly there.")?;
+    }
+    writeln!(out)?;
+    if undo.deletes_project {
+        writeln!(out, "  delete the folder {target}, which the unpack made")?;
+    }
+    if undo.reverts_code {
+        writeln!(out, "  put the code and its branches back")?;
+    }
+    for (action, paths) in [("delete", &undo.deletes), ("restore", &undo.restores)] {
+        for path in paths.iter().take(SHOWN) {
+            writeln!(out, "  {action:<7}  {}", name(&path.to_string_lossy()))?;
+        }
+        if paths.len() > SHOWN {
+            writeln!(out, "  {action:<7}  {} more", paths.len() - SHOWN)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn scan(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {

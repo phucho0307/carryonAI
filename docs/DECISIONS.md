@@ -47,11 +47,28 @@ decided afterwards. Where they differ, this file wins.
 - `.claude/settings.local.json` needs `--local-settings`. There is a warning for other files
   that can make programs run commands, such as `.vscode/tasks.json`.
 - Nothing is read or written through links in the target.
+- Order after you agree: take everything out into a private folder, try the code changes in a
+  separate Git store, make backups, write a journal, and only then change the target. New
+  projects are prepared next to their place and moved there in one step.
+- A failure takes everything back. After a crash, the next unpack stops and asks for `undo`.
+- `undo` first checks every file. If one was changed since the unpack, it lists them and changes
+  nothing. In a project that the unpack made, new files, commits, branches, or settings also
+  stop it. Installed packages, such as `node_modules`, do not.
+- Text in a chat that you continued after unpacking counts as a change, so `undo` then refuses.
+- After `undo`, unused commit data stays in the target's Git store until Git cleans it up.
+
+### Known limit: going back and forth
+
+Packing does not clean up the first computer. If you moved uncommitted changes from A to B, and
+then pack on B, unpacking on A stops because A still has its old uncommitted changes. Commit
+them or run `git stash -u` on A first. Committing before you switch avoids this.
 
 ## Limits and storage
 
 - At most 200,000 files and 10 GiB before compression, adjustable with flags.
-- `undo` keeps the last 3 backups in a private folder outside the project (milestone 4).
+- `undo` keeps the last 3 backups in a private folder outside the project: `CARRYON_STATE_DIR`,
+  or `~/.local/state/carryon` on Linux, `~/Library/Application Support/carryon` on macOS, and
+  `%LOCALAPPDATA%\carryon` on Windows. Backups of env files and chats are not encrypted.
 
 ## Verified storage formats
 
@@ -68,8 +85,8 @@ Checked by running each tool, looking only at structure:
   Names over 200 characters are cut there and get `-` and a hash of the path.
 - Codex resumed a chat that was copied to an empty `CODEX_HOME` with its paths rewritten, on
   Linux, against a fake local model server. Its databases were not copied.
-- Claude Code also resumed a chat that was copied by hand to another folder with its paths
-  rewritten, on Linux, against a fake local model server.
+- Both tools resumed a chat that `carryon` moved to another home folder and a renamed project,
+  on Linux, against a fake local model server. The earlier messages reached the model.
 - Permission settings planted in a chat had no effect in `claude -p --resume` and
   `codex exec resume`. The interactive screens were not checked.
 - `subagents`, `tool-results`, and `memory` come from the specification. This was a fresh

@@ -5,6 +5,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 pub mod agent;
+pub mod apply;
 pub mod bundle;
 pub mod entry_path;
 pub mod envfiles;
@@ -12,6 +13,7 @@ pub mod error;
 mod fsutil;
 pub mod git;
 mod hash;
+mod journal;
 mod jsonl;
 pub mod manifest;
 pub mod pack;
@@ -19,11 +21,13 @@ pub mod passphrase;
 pub mod paths;
 pub mod project;
 pub mod remote;
+mod restore;
 mod rewrite;
 pub mod runtime;
 pub mod scan;
 mod select;
 pub mod state;
+pub mod undo;
 pub mod unpack;
 pub mod warning;
 

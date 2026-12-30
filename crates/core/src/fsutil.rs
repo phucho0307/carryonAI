@@ -1,4 +1,5 @@
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -74,7 +75,7 @@ pub(crate) fn look(base: &Path, relative: &str) -> Result<Option<Metadata>> {
         path.push(part);
         let metadata = match path.symlink_metadata() {
             Ok(metadata) => metadata,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::io("read", path)(e)),
         };
         if metadata.is_symlink() {
@@ -89,4 +90,39 @@ pub(crate) fn look(base: &Path, relative: &str) -> Result<Option<Metadata>> {
         }
     }
     Ok(None)
+}
+
+/// Creates a folder, and any missing parents, that only the current user can
+/// open.
+pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(path)
+        .map_err(Error::io("create the folder", path))
+}
+
+/// Creates a new file that only the current user can read. Fails if anything
+/// is already there.
+pub(crate) fn create_private_file(path: &Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map_err(Error::io("create", path))
+}
+
+/// Deletes something that this tool made. It is fine if it is not there.
+pub(crate) fn remove_all(path: &Path) -> Result<()> {
+    let result = match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match result {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("delete", path)(e)),
+        _ => Ok(()),
+    }
 }

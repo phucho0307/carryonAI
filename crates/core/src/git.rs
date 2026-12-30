@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hash::Hashed;
 use crate::manifest::{GitRef, MAX_NEWEST};
 use crate::project::canonical;
 use crate::remote;
@@ -69,6 +70,10 @@ pub struct GitState {
 #[derive(Debug, Clone)]
 pub struct Git {
     root: PathBuf,
+    /// Used instead of the real index.
+    index: Option<PathBuf>,
+    /// Where new objects go, and where the repository keeps its own.
+    quarantine: Option<(PathBuf, PathBuf)>,
 }
 
 impl Git {
@@ -96,14 +101,36 @@ impl Git {
     pub(crate) fn at(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            index: None,
+            quarantine: None,
         }
+    }
+
+    /// The same repository with another index file, to try something out.
+    pub(crate) fn with_index(&self, index: &Path) -> Self {
+        Self {
+            index: Some(index.to_path_buf()),
+            ..self.clone()
+        }
+    }
+
+    /// The same repository, but everything new is stored in `dir`, which must
+    /// not exist yet. The repository itself does not change.
+    pub(crate) fn quarantined(&self, dir: &Path) -> Result<Self> {
+        let objects = self.text("find its data", &["rev-parse", "--git-path", "objects"])?;
+        let objects = canonical(&self.root.join(objects))?;
+        crate::fsutil::create_private_dir(dir)?;
+        Ok(Self {
+            quarantine: Some((dir.to_path_buf(), objects)),
+            ..self.with_index(&dir.join("index"))
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         for (name, _) in std::env::vars_os() {
             // These can point Git at another repository or change its output.
@@ -141,6 +168,21 @@ impl Git {
             .args(["-c", "core.quotePath=false"])
             .args(args)
             .stdin(Stdio::null());
+        if let Some(index) = &self.index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        if let Some((new, own)) = &self.quarantine {
+            // Quoted, because a plain `:` or `;` would end the path.
+            let own = own.to_string_lossy();
+            let own = if cfg!(windows) {
+                own.replace('\\', "/")
+            } else {
+                own.replace('\\', "\\\\").replace('"', "\\\"")
+            };
+            command
+                .env("GIT_OBJECT_DIRECTORY", new)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", format!("\"{own}\""));
+        }
         command
     }
 
@@ -199,25 +241,28 @@ impl Git {
     /// A patch from HEAD to the index, or from the index to the files. The
     /// options undo user settings that would make it impossible to apply.
     pub(crate) fn patch(&self, staged: bool) -> Result<File> {
-        let mut args = vec![
-            "diff",
-            "--binary",
-            "--full-index",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--no-relative",
-            "--submodule=short",
-            "--ignore-submodules=dirty",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "-U3",
-        ];
-        if staged {
-            args.push("--cached");
+        self.to_file("save your changes", &patch_arguments(staged))
+    }
+
+    /// The hash of the same patch, without storing it anywhere.
+    pub(crate) fn patch_hash(&self, staged: bool) -> Result<Option<String>> {
+        let failed = || Error::io("run git in", &self.root);
+        let mut child = self
+            .command(&patch_arguments(staged))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(failed())?;
+        let Some(output) = child.stdout.take() else {
+            return Err(Error::GitOutput("compare changes"));
+        };
+        let mut output = Hashed::new(output);
+        io::copy(&mut output, &mut io::sink()).map_err(failed())?;
+        if !child.wait().map_err(failed())?.success() {
+            return Err(Error::GitOutput("compare changes"));
         }
-        self.to_file("save your changes", &args)
+        let (size, hash) = output.finish();
+        Ok((size > 0).then_some(hash))
     }
 
     /// Puts commits into a Git bundle. Returns `None` when there are none.
@@ -648,8 +693,30 @@ struct Changes {
     unreadable: Vec<String>,
 }
 
-fn fields(out: &[u8]) -> impl Iterator<Item = String> {
+pub(crate) fn fields(out: &[u8]) -> impl Iterator<Item = String> {
     out.split(|b| *b == 0)
         .filter(|f| !f.is_empty())
         .map(|f| String::from_utf8_lossy(f).into_owned())
+}
+
+fn patch_arguments(staged: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--submodule=short",
+        "--ignore-submodules=dirty",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-U3",
+    ];
+    if staged {
+        args.push("--cached");
+    }
+    args
 }

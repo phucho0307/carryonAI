@@ -113,6 +113,37 @@ pub enum Error {
     LinkInTheWay(PathBuf),
     #[error("{} is in the way", .0.display())]
     InTheWay(PathBuf),
+    #[error(
+        "the repository at the remote does not have the commits that these changes build on. \
+         Push them from the other computer, or pack again with --full-history"
+    )]
+    RemoteLacksCommits,
+    #[error("another {APP_NAME} command is running")]
+    Busy,
+    #[error("it was stopped")]
+    Cancelled,
+    #[error(
+        "an earlier unpack was interrupted. Run '{APP_NAME} undo' first, which puts everything \
+         back as it was"
+    )]
+    Interrupted,
+    #[error(
+        "{reason}. Not everything could be put back: {source}. Solve that, then run \
+         '{APP_NAME} undo {id}'"
+    )]
+    RollbackFailed {
+        id: String,
+        reason: Box<Error>,
+        source: Box<Error>,
+    },
+    #[error("there is nothing to undo")]
+    NothingToUndo,
+    #[error("there is no backup with the name '{0}'")]
+    UnknownUnpack(String),
+    #[error("these changed after the unpack, so nothing was undone: {0}")]
+    EditedSince(String),
+    #[error("{} cannot be read. It may be damaged or from a newer version", .0.display())]
+    JournalUnreadable(PathBuf),
     #[error("could not write the bundle")]
     WriteBundle(#[source] io::Error),
 }

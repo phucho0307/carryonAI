@@ -15,10 +15,12 @@ use crate::fsutil::{changed_recently, look};
 use crate::git::{Git, GitState, Remote};
 use crate::hash::{hash_file, hex};
 use crate::manifest::{
-    Commits, Entry, EntryKind, GitInfo, GitRef, MAX_NEWEST, Manifest, SessionInfo,
+    Commits, Entry, EntryKind, GitInfo, GitRef, MAX_NEWEST, Manifest, STAGED_PATCH, SessionInfo,
+    UNSTAGED_PATCH,
 };
 use crate::paths::PathStyle;
 use crate::project::canonical;
+use crate::restore::RepoChange;
 use crate::rewrite::{PathMap, Rewriter};
 use crate::runtime::{self, Install, Installed, Requirement};
 use crate::select::is_local_settings;
@@ -109,6 +111,13 @@ pub struct ChatPlan {
     pub action: ChatAction,
 }
 
+impl UnpackPlan {
+    /// Everything is here already, or stays as it is.
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty() && self.repo.is_none() && !self.creates_target
+    }
+}
+
 impl ChatPlan {
     /// The id to resume the chat from the bundle with.
     pub fn resume_id(&self) -> &str {
@@ -158,11 +167,13 @@ pub struct UnpackPlan {
     pub missing_programs: Vec<String>,
     pub warnings: Vec<Warning>,
     #[serde(skip)]
-    #[expect(dead_code, reason = "used once unpacking makes changes")]
     pub(crate) writes: Vec<PlannedWrite>,
     #[serde(skip)]
-    #[expect(dead_code, reason = "used once unpacking makes changes")]
     pub(crate) repo: Option<RepoChange>,
+    #[serde(skip)]
+    pub(crate) options: UnpackOptions,
+    #[serde(skip)]
+    pub(crate) paths: PathMap,
 }
 
 /// The folder that a file is placed in.
@@ -226,7 +237,7 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn inspect(target: &Path, code: bool) -> Result<Target> {
+pub(crate) fn inspect(target: &Path, code: bool) -> Result<Target> {
     if !target.exists() {
         return Ok(Target::New);
     }
@@ -334,6 +345,10 @@ impl Write for Compare {
 /// needs unpacked Git data is checked later, before the target is changed.
 pub fn plan(bundle: &Bundle, options: &UnpackOptions) -> Result<UnpackPlan> {
     let manifest = bundle.manifest();
+    // Its half-done changes would otherwise look like work of the user.
+    if options.state.is_interrupted()? {
+        return Err(Error::Interrupted);
+    }
     let target = resolve(&options.target)?;
     let found = inspect(&target, options.code)?;
     if !options.code && !target.exists() {
@@ -398,20 +413,6 @@ fn check_clean(git: &Git, state: &GitState) -> Result<()> {
     Ok(())
 }
 
-/// How the code of an existing repository will change.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RepoChange {
-    /// The full name of the branch that is checked out before.
-    pub old_branch: Option<String>,
-    pub old_commit: String,
-    pub branch: Option<String>,
-    /// What `branch` points to before. `None` when it does not exist yet.
-    pub branch_before: Option<String>,
-    pub commit: String,
-    /// Other branches and tags to create.
-    pub new_refs: Vec<GitRef>,
-}
-
 /// Whether the commit from the bundle builds on one that is here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Builds {
@@ -441,8 +442,28 @@ fn builds_on(git: &Git, info: &GitInfo, commit: &str, old: &str, here: bool) -> 
     })
 }
 
+/// Whether the target has the same commit, branches, and changes already.
+fn has_same_code(git: &Git, manifest: &Manifest, state: &GitState) -> Result<bool> {
+    let info = &manifest.git;
+    let hash = |path: &str| {
+        let entry = manifest.entries.iter().find(|e| e.path == path);
+        entry.map(|e| e.sha256.clone())
+    };
+    if state.head != info.head || state.branch != info.branch {
+        return Ok(false);
+    }
+    let refs = git.refs()?;
+    Ok(info.refs.iter().all(|r| refs.contains(r))
+        && !state
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::HiddenChanges)
+        && git.patch_hash(true)? == hash(STAGED_PATCH)
+        && git.patch_hash(false)? == hash(UNSTAGED_PATCH))
+}
+
 /// Checks that the target can take the code without losing anything of its own.
-fn plan_update(
+pub(crate) fn plan_update(
     git: &Git,
     manifest: &Manifest,
     warnings: &mut Vec<Warning>,
@@ -460,7 +481,13 @@ fn plan_update(
     if !related {
         return Err(Error::DifferentRepository);
     }
-    check_clean(git, &state)?;
+    if let Err(error) = check_clean(git, &state) {
+        // The same bundle, or one with only newer chats.
+        if matches!(error, Error::TargetNotClean(_)) && has_same_code(git, manifest, &state)? {
+            return Ok((CodePlan::AlreadyThere, None));
+        }
+        return Err(error);
+    }
     if info.commits == Commits::None && !here {
         return Err(Error::TargetNeedsFetch);
     }
@@ -998,6 +1025,8 @@ impl<'a> Planner<'a> {
             warnings: self.warnings,
             writes: self.writes,
             repo,
+            options: self.options.clone(),
+            paths: self.map,
         }
     }
 }

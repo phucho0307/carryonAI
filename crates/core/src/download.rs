@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::crypto::CryptoProvider;
 use tempfile::NamedTempFile;
 use ureq::tls::{RootCerts, TlsConfig};
 
@@ -15,17 +16,22 @@ use crate::{APP_NAME, Error, Result};
 /// Larger than every tool. A broken server could otherwise fill the disk.
 const MAX_SIZE: u64 = 1 << 30;
 
+/// What all secure connections are made with.
+#[expect(
+    deprecated,
+    reason = "the only difference is protection against future computers. Downloads are public, \
+              what is sent to another computer is encrypted once more, and the other provider is \
+              hard to build"
+)]
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Opens a file on a server.
 pub fn open(url: &str) -> Result<Box<dyn Read>> {
-    #[expect(
-        deprecated,
-        reason = "public files need no protection against future computers, and the other one is \
-                  hard to build"
-    )]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(provider)
+        .unversioned_rustls_crypto_provider(provider())
         .build();
     let agent = ureq::Agent::config_builder()
         .https_only(true)

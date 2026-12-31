@@ -19,6 +19,15 @@ passwords:
 - Anyone with the file can try passphrases for as long as they like. The generated one is far too
   strong for that. A short or common one of your own may not be.
 
+## Sending over Wi-Fi
+
+- The QR code is the key to your project. Do not show it on a shared screen, in a call, or in a photo.
+- Laptop A asks before it sends, and shows the name of the computer that has the code. Say no if it is
+  not yours. Any computer can call itself what it likes, so look at the other screen too.
+- Others in the same Wi-Fi can see that two computers exchange data and how much, but not what. They
+  can disturb the connection, but not read or change anything.
+- Laptop A only accepts connections while `carryon send` runs. Your firewall may ask you to allow it.
+
 ## What it protects against
 
 | Risk | What `carryon` does |
@@ -46,6 +55,7 @@ does not know, or package names that could be something else. The full list is i
 - sends nothing about you or the project to those servers, apart from the names of the packages that
   the package managers ask for
 - never prints chat contents or env values
+- lets nobody else use its page in the browser, neither other computers nor other websites
 
 ## What it does not protect against
 
@@ -60,7 +70,9 @@ does not know, or package names that could be something else. The full list is i
   instructions for it. Only continue chats that you trust.
 - **Installed libraries.** They come from the other computer and not from the official registry, and
   are not compared with it. If you do not trust that computer, delete them and install again.
-- **Other programs on your computer** that run as you can read everything you can.
+- **Other programs on your computer** that run as you can read everything you can. Other people who
+  are logged in to the same computer could try to open the page before your browser does. Then your
+  browser says that the link was already used, and everything stops.
 - **Backups.** The last 3 unpacks can be undone. For that, replaced env files and chats are kept in
   a private folder, not encrypted. Replaced libraries are kept in `.git/carryon` of the project.
   [docs/DECISIONS.md](docs/DECISIONS.md) says where. You can delete that folder at any time when no

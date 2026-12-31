@@ -101,7 +101,7 @@ pub fn unpack_plan(out: &mut impl Write, manifest: &Manifest, plan: &UnpackPlan)
         CodePlan::Clone { remote } => {
             writeln!(out, "  clone {} (needs the internet)", name(&remote.url))?;
         }
-        CodePlan::Restore => writeln!(out, "  restore the history from the file")?,
+        CodePlan::Restore => writeln!(out, "  restore the whole history")?,
         CodePlan::NewRepository => writeln!(out, "  start a repository without commits")?,
         CodePlan::AlreadyThere => writeln!(out, "  already the same")?,
         CodePlan::KeepNewer => writeln!(out, "  left alone, because it is newer here")?,
@@ -338,7 +338,12 @@ pub fn stage(stage: Stage) -> &'static str {
 }
 
 /// What to do after an unpack.
-pub fn unpacked(out: &mut impl Write, plan: &UnpackPlan, id: &str) -> io::Result<()> {
+pub fn unpacked(
+    out: &mut impl Write,
+    plan: &UnpackPlan,
+    id: &str,
+    from_file: bool,
+) -> io::Result<()> {
     writeln!(out, "\nThe project is in:")?;
     writeln!(out, "  {}", name(&plan.target.to_string_lossy()))?;
     if !plan.installs.is_empty() && plan.setup.is_none() {
@@ -375,6 +380,9 @@ pub fn unpacked(out: &mut impl Write, plan: &UnpackPlan, id: &str) -> io::Result
         }
     }
     writeln!(out, "\nTo take everything back:\n  {APP_NAME} undo {id}")?;
+    if !from_file {
+        return Ok(());
+    }
     writeln!(
         out,
         "\nThe .{BUNDLE_EXTENSION} file still holds your chats and env values. Delete it when you \

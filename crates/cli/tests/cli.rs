@@ -2,9 +2,9 @@
 mod common;
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 use common::{Bundle, CHAT_SECRET, ENV_SECRET, Forge, Lab, PASSPHRASE};
 use serde_json::json;
@@ -17,7 +17,14 @@ fn carryon(lab: &Lab, args: &[&str]) -> Output {
 }
 
 fn carryon_with_input(lab: &Lab, args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_carryon"))
+    let mut child = start(lab, args);
+    // The program may have ended without reading its input.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+fn start(lab: &Lab, args: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_carryon"))
         .args(args)
         .current_dir(&lab.project)
         .env("HOME", &lab.base)
@@ -31,10 +38,19 @@ fn carryon_with_input(lab: &Lab, args: &[&str], input: &str) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
+        .unwrap()
+}
+
+/// Starts to send, and returns the code that it shows.
+fn start_to_send(lab: &Lab, args: &[&str]) -> (Child, String) {
+    let mut child = start(lab, &[&["send", "--no-browser"], args].concat());
+    let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+    lines
+        .find(|l| l.as_ref().unwrap().contains("type this there"))
+        .expect("it shows a code")
         .unwrap();
-    // The program may have ended without reading its input.
-    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
-    child.wait_with_output().unwrap()
+    let code = lines.next().unwrap().unwrap().trim().to_owned();
+    (child, code)
 }
 
 fn text(out: &Output) -> String {
@@ -500,4 +516,79 @@ fn really_gets_a_project_ready() {
     let out = bare_computer(&two, &["undo", "--yes"], &two.project, "");
     assert!(out.status.success(), "{}", text(&out));
     assert!(!target.exists());
+}
+
+#[test]
+fn sends_a_project_to_another_computer() {
+    let (one, two) = (full_lab(), Lab::new());
+    let (sender, code) = start_to_send(&one, &["--yes"]);
+    let receive = |args: &[&str], code: &str| {
+        let args = [&["receive", "--no-browser", "--no-setup"], args].concat();
+        carryon_with_input(&two, &args, &format!("{code}\n"))
+    };
+    let wrong = receive(&["--yes"], "1234-5678");
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(text(&wrong).contains("typing mistake"));
+
+    // Nothing happens without an answer, and the code still works after that.
+    let unsure = receive(&[], &code);
+    assert_eq!(unsure.status.code(), Some(1));
+    assert!(text(&unsure).contains("Add --yes"), "{}", text(&unsure));
+    let target = two.project.join("My app é");
+    assert!(!target.exists());
+
+    let out = receive(&["--yes"], &code.to_lowercase());
+    let shown = text(&out);
+    assert!(out.status.success(), "{shown}");
+    assert_no_secrets(&shown);
+    for expected in [A, B, ".env", "claude --resume", "carryon undo"] {
+        assert!(shown.contains(expected), "{expected} missing in:\n{shown}");
+    }
+    // The code is a secret, and there is no file to delete.
+    assert!(!shown.contains(&code) && !shown.contains(".carryon file"));
+    let env = fs::read_to_string(target.join(".env")).unwrap();
+    assert!(env.contains(ENV_SECRET));
+    let sent = sender.wait_with_output().unwrap();
+    assert!(sent.status.success(), "{}", text(&sent));
+    assert!(text(&sent).contains("The other laptop has everything now"));
+
+    // Again, now that everything is there.
+    let (sender, code) = start_to_send(&one, &["--yes"]);
+    let args = ["--yes", "--to", target.to_str().unwrap()];
+    let again = text(&receive(&args, &code));
+    assert!(again.contains("nothing to change"), "{again}");
+    assert!(sender.wait_with_output().unwrap().status.success());
+    assert!(carryon(&two, &["undo", "--yes"]).status.success());
+    assert!(!target.exists());
+}
+
+#[test]
+fn does_not_send_without_an_answer() {
+    let (one, two) = (full_lab(), Lab::new());
+    let (sender, code) = start_to_send(&one, &[]);
+    let args = ["receive", "--no-browser", "--yes"];
+    let out = carryon_with_input(&two, &args, &code);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("the other computer said no"));
+    let sent = sender.wait_with_output().unwrap();
+    assert_eq!(sent.status.code(), Some(1));
+    assert!(text(&sent).contains("Add --yes"), "{}", text(&sent));
+}
+
+#[test]
+fn a_name_from_elsewhere_does_not_choose_a_hidden_folder() {
+    let (one, two) = (full_lab(), Lab::new());
+    let hidden = one.base.join(".ssh");
+    fs::rename(&one.project, &hidden).unwrap();
+    let hidden = Lab {
+        project: hidden,
+        ..one
+    };
+    let (mut sender, code) = start_to_send(&hidden, &["--yes"]);
+    let args = ["receive", "--no-browser", "--yes"];
+    let out = carryon_with_input(&two, &args, &code);
+    assert!(text(&out).contains("with --to"), "{}", text(&out));
+    assert!(!two.project.join(".ssh").exists());
+    sender.kill().unwrap();
+    sender.wait().unwrap();
 }

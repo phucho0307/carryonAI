@@ -1,9 +1,9 @@
 # carryonAI
 
 `carryon` makes a project on laptop B the same as on laptop A, and ready to run: code, files,
-installed libraries, `.env` files, and your Claude Code and Codex chats. If laptop B lacks the right
-Node.js, Python, or packages, it gets those too. Everything of yours goes into one encrypted file
-that you move yourself. There is no cloud and no account.
+installed libraries, `.env` files, and your Claude Code and Codex chats. Laptop B scans a QR code from
+laptop A, both of you agree, and the project goes directly over your own Wi-Fi, encrypted. If laptop
+B lacks the right Node.js, Python, or packages, it gets those too. There is no cloud and no account.
 
 **Status: in development.** It passes its automatic tests on Linux, macOS, and Windows, but nobody
 has tried it on real laptops yet. Keep your own copy of anything important, and see the
@@ -17,21 +17,23 @@ You need [Rust](https://rustup.rs) and Git on both computers.
 cargo install --git https://github.com/phucho0307/carryonAI carryon-cli
 ```
 
-On the first computer, in your project:
+Connect both laptops to the same Wi-Fi. On laptop A, in your project:
 
 ```sh
-carryon pack
+carryon send
 ```
 
-It shows what it will take, asks, and then shows a passphrase once. Move the `.carryon` file any way
-you like, and send the passphrase another way. On the second computer:
+On laptop B, in the folder where you keep your projects:
 
 ```sh
-carryon unpack my-app.carryon --to my-app
+carryon receive
 ```
 
-It shows what it will change, asks once, and does all of it. Then start your app as usual, with
-`carryon run` in front if it says so:
+Both open a page in your browser. Point the camera of laptop B at the QR code on laptop A. Then press
+**Send** on laptop A, look at the list on laptop B, and press **Agree**. Without a camera, type the
+code instead.
+
+Then start your app as usual, with `carryon run` in front if it says so:
 
 ```sh
 cd my-app
@@ -39,6 +41,12 @@ carryon run npm run dev
 ```
 
 If you change your mind, `carryon undo` puts everything back.
+
+### Without a shared Wi-Fi
+
+`carryon pack` writes the same into one encrypted file and shows a passphrase once. Move the file any
+way you like, and send the passphrase another way. On the other computer, run
+`carryon unpack my-app.carryon --to my-app`.
 
 ## What is moved
 
@@ -66,13 +74,17 @@ If you change your mind, `carryon undo` puts everything back.
 Useful options:
 
 - `carryon scan` shows what would be moved, and changes nothing.
+- `carryon receive --to <folder>` puts the project somewhere else.
+- `carryon send --no-browser` and `carryon receive --no-browser` stay in the terminal.
 - `carryon unpack … --dry-run` shows the plan, and changes nothing.
-- `carryon unpack … --no-setup` downloads and installs nothing, and shows the commands instead.
-- `carryon unpack … --no-code` brings only chats and env files.
-- `carryon unpack … --replace` replaces files that Git does not know and that differ, after a backup.
-- `carryon pack --light` makes a small file without libraries, ignored files, and commits that are
-  on GitHub. The other computer downloads those.
-- `carryon pack --no-libraries`, `--no-env`, and `--no-sessions` leave out one thing.
+- `carryon receive --no-setup` downloads and installs nothing, and shows the commands instead.
+- `carryon receive --no-code` brings only chats and env files.
+- `carryon receive --replace` replaces files that Git does not know and that differ, after a backup.
+- `carryon send --light` leaves out libraries, ignored files, and commits that are on GitHub. The other
+  computer downloads those.
+- `carryon send --no-libraries`, `--no-env`, and `--no-sessions` leave out one thing.
+
+`unpack` has the same options as `receive`, and `pack` the same as `send`.
 
 ## When both computers have something
 
@@ -89,6 +101,7 @@ Useful options:
   stash them there first.
 - Text inside chats still mentions the old folder.
 - You run it when you switch. It does not sync in the background.
+- Some guest networks, and firewalls at work, keep laptops apart. Use a phone hotspot or a file then.
 
 ## More
 

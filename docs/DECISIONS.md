@@ -6,8 +6,9 @@ decided afterwards. Where they differ, this file wins.
 ## Scope
 
 - **Codex chats are in scope**, next to Claude Code. The original request left them out.
-- **Encrypted file first, Wi-Fi later.** v0.1 makes a file that you move yourself. A later
-  version sends the same file directly between two computers after you type a short code.
+- **Directly over the local network, with a QR code.** The owner asked for this. `carryon send` shows
+  the code, `carryon receive` scans it, and both people agree. The encrypted file from before stays
+  for computers that are not in the same network. There is no cloud and no server in between.
 - **Run on demand.** You run a command on each computer when you switch. There is no
   background sync. Chats that changed on both computers are both kept.
 
@@ -66,6 +67,30 @@ decided afterwards. Where they differ, this file wins.
   `carryon setup` goes on from there.
 - `undo` also takes back what was installed. Files that packages generated and Git ignores do not
   count as your work, and may stay in a project that was there before.
+
+## Sending over the local network
+
+- What is sent is the same encrypted bundle that `pack` writes, with a random secret of 128 bits as its
+  passphrase. The secret is only in the code on the screen and is never sent.
+- Around it is a TLS 1.3 connection. The sender makes a new certificate each time, and the code holds
+  the start of its SHA-256, so the receiver only talks to that computer. The receiver proves that it
+  has the code with a hash of the secret.
+- The person at the sender is asked after the other computer has shown the code, and sees its name.
+  Someone could have photographed the screen. This is instead of a question at the start, so it is not
+  one more click. After a no, the code is dead. It also ends after 15 minutes without use.
+- The list of contents goes first, so the receiver shows the whole plan and asks before anything else
+  is copied. Only when a chat is already there, the bundle is needed to compare them. Then it is copied
+  first, still encrypted, into a file without a name that the system deletes.
+- The receiver only connects to addresses in local networks, so a wrong code cannot send it to the
+  internet. The sender only listens on its own local addresses, at a random port, and only while
+  `carryon send` runs.
+- Camera and buttons are a page in the browser, because a terminal has no camera. A small server on
+  this computer shows it. It only answers `localhost`, its link works once, and pages from elsewhere
+  are refused. If the link is opened a second time, everything stops. Pictures from the camera only go
+  to this server and are not kept.
+- When no folder was given, the project goes into a folder with its name in the current one. Hidden
+  names are refused, because the name comes from the other computer.
+- Only IPv4 for now.
 
 ## Unpacking
 

@@ -28,8 +28,10 @@ mod restore;
 mod rewrite;
 pub mod runtime;
 pub mod scan;
+
 mod select;
 pub mod setup;
+pub mod share;
 pub mod state;
 pub mod tools;
 pub mod undo;

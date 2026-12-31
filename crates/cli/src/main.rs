@@ -1,9 +1,11 @@
 mod output;
+mod page;
 mod prompt;
+mod share;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +16,7 @@ use carryon_core::passphrase::Passphrase;
 use carryon_core::scan::{ScanOptions, scan};
 use carryon_core::setup::{self, SetupPlan};
 use carryon_core::state::StateDir;
-use carryon_core::unpack::{self, UnpackOptions};
+use carryon_core::unpack::{self, UnpackOptions, UnpackPlan};
 use carryon_core::{APP_NAME, Error, undo};
 use clap::{Args, Parser, Subcommand};
 
@@ -39,6 +41,34 @@ enum Command {
         /// Show what 'pack --light' would take.
         #[arg(long)]
         light: bool,
+    },
+    /// Send the project to another computer in the same Wi-Fi. Shows a QR code
+    /// that the other computer scans.
+    Send {
+        #[command(flatten)]
+        select: SelectArguments,
+        /// Send to the first computer that has the code, without asking.
+        #[arg(short, long)]
+        yes: bool,
+        /// Stay in the terminal, and do not open a page in the browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Get a project from another computer in the same Wi-Fi. Scans the QR code
+    /// that 'carryon send' shows there.
+    Receive {
+        /// Project folder. The default is a folder with the name of the project,
+        /// or the current folder if that is a project.
+        #[arg(long, value_name = "PATH")]
+        to: Option<PathBuf>,
+        #[command(flatten)]
+        place: PlaceArguments,
+        /// Do not ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+        /// Stay in the terminal, and type the code instead of scanning it.
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Write the project, its chats, and its env files into one encrypted file.
     Pack(PackArguments),
@@ -69,16 +99,9 @@ enum Command {
     },
 }
 
+/// What to bring, for 'unpack' and 'receive'.
 #[derive(Args)]
-struct UnpackArguments {
-    /// File made by the other computer.
-    file: PathBuf,
-    /// Project folder. It can be new, or an existing copy of the same project.
-    #[arg(long, value_name = "PATH")]
-    to: PathBuf,
-    /// Only show what would change.
-    #[arg(long)]
-    dry_run: bool,
+struct PlaceArguments {
     /// Bring only chats and env files, and leave the code alone.
     #[arg(long)]
     no_code: bool,
@@ -91,12 +114,6 @@ struct UnpackArguments {
     /// Do not download tools or install packages. Only show the commands.
     #[arg(long)]
     no_setup: bool,
-    /// Do not ask for confirmation.
-    #[arg(short, long)]
-    yes: bool,
-    /// Read the passphrase from the first line of standard input.
-    #[arg(long)]
-    passphrase_stdin: bool,
     /// Most files to accept.
     #[arg(long, value_name = "N", default_value_t = Limits::default().entries)]
     max_files: usize,
@@ -105,14 +122,27 @@ struct UnpackArguments {
     max_size: u64,
 }
 
+impl PlaceArguments {
+    fn limits(&self) -> Limits {
+        limits(self.max_files, self.max_size)
+    }
+
+    fn options(&self, target: &Path, agents: AgentRoots, state: StateDir) -> UnpackOptions {
+        let mut options = UnpackOptions::new(target, agents, state);
+        options.code = !self.no_code;
+        options.replace = self.replace;
+        options.local_settings = self.local_settings;
+        options.setup = !self.no_setup;
+        options
+    }
+}
+
+/// What to take, for 'pack' and 'send'.
 #[derive(Args)]
-struct PackArguments {
+struct SelectArguments {
     /// Project folder.
     #[arg(default_value = ".")]
     path: PathBuf,
-    /// File or folder to write to. The default is <project>.carryon here.
-    #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
     /// Also include ignored files that match, such as '*.pem'. Can be repeated.
     #[arg(long, value_name = "GLOB")]
     include: Vec<String>,
@@ -132,6 +162,59 @@ struct PackArguments {
     /// With --light: include every branch and tag, not only unpushed commits.
     #[arg(long, requires = "light")]
     full_history: bool,
+    /// Most files to pack.
+    #[arg(long, value_name = "N", default_value_t = Limits::default().entries)]
+    max_files: usize,
+    /// Most data to pack before compression, in GiB.
+    #[arg(long, value_name = "GIB", default_value_t = Limits::default().size >> 30)]
+    max_size: u64,
+}
+
+impl SelectArguments {
+    fn into_options(self) -> Result<PackOptions> {
+        Ok(PackOptions {
+            limits: limits(self.max_files, self.max_size),
+            scan: ScanOptions {
+                path: self.path,
+                agents: AgentRoots::from_env()?,
+                env: !self.no_env,
+                sessions: !self.no_sessions,
+                libraries: !self.light && !self.no_libraries,
+                ignored: !self.light,
+                full_history: !self.light || self.full_history,
+                include: self.include,
+            },
+        })
+    }
+}
+
+#[derive(Args)]
+struct UnpackArguments {
+    /// File made by the other computer.
+    file: PathBuf,
+    /// Project folder. It can be new, or an existing copy of the same project.
+    #[arg(long, value_name = "PATH")]
+    to: PathBuf,
+    #[command(flatten)]
+    place: PlaceArguments,
+    /// Only show what would change.
+    #[arg(long)]
+    dry_run: bool,
+    /// Do not ask for confirmation.
+    #[arg(short, long)]
+    yes: bool,
+    /// Read the passphrase from the first line of standard input.
+    #[arg(long)]
+    passphrase_stdin: bool,
+}
+
+#[derive(Args)]
+struct PackArguments {
+    #[command(flatten)]
+    select: SelectArguments,
+    /// File or folder to write to. The default is <project>.carryon here.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
     /// Replace the output file if it exists.
     #[arg(long)]
     force: bool,
@@ -141,12 +224,6 @@ struct PackArguments {
     /// Read the passphrase from the first line of standard input.
     #[arg(long, requires = "yes")]
     passphrase_stdin: bool,
-    /// Most files to pack.
-    #[arg(long, value_name = "N", default_value_t = Limits::default().entries)]
-    max_files: usize,
-    /// Most data to pack before compression, in GiB.
-    #[arg(long, value_name = "GIB", default_value_t = Limits::default().size >> 30)]
-    max_size: u64,
 }
 
 fn main() -> ExitCode {
@@ -185,6 +262,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 output::scan(&mut out, &report)?;
             }
         }
+        Command::Send {
+            select,
+            yes,
+            no_browser,
+        } => return share::send(&mut out, select, yes, no_browser),
+        Command::Receive {
+            to,
+            place,
+            yes,
+            no_browser,
+        } => return share::receive(&mut out, to, place, yes, no_browser),
         Command::Pack(arguments) => pack(&mut out, arguments)?,
         Command::Unpack(arguments) => return unpack(&mut out, arguments),
         Command::Setup { path, yes } => {
@@ -301,22 +389,15 @@ fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<ExitCode> 
     if arguments.passphrase_stdin && !arguments.yes && !arguments.dry_run {
         bail!("--passphrase-stdin needs --yes or --dry-run, because it leaves no way to answer");
     }
-    let limits = limits(arguments.max_files, arguments.max_size);
+    let limits = arguments.place.limits();
     let open = |passphrase| Bundle::open(&arguments.file, passphrase, limits);
     let bundle = if arguments.passphrase_stdin {
         open(prompt::passphrase_from_stdin()?)?
     } else {
         prompt::open_with_passphrase(out, open)?
     };
-    let mut options = UnpackOptions::new(
-        &arguments.to,
-        AgentRoots::from_env()?,
-        StateDir::from_env()?,
-    );
-    options.code = !arguments.no_code;
-    options.replace = arguments.replace;
-    options.local_settings = arguments.local_settings;
-    options.setup = !arguments.no_setup;
+    let (agents, state) = (AgentRoots::from_env()?, StateDir::from_env()?);
+    let options = arguments.place.options(&arguments.to, agents, state);
     let plan = unpack::plan(&bundle, &options)?;
     output::unpack_plan(out, bundle.manifest(), &plan)?;
     if arguments.dry_run {
@@ -336,9 +417,23 @@ fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<ExitCode> 
         return set_up(out, setup, &plan.missing_programs, &options.state);
     }
 
+    let (code, id) = put_in_place(out, &bundle, &plan, &options.state, || {})?;
+    output::unpacked(out, &plan, &id, true)?;
+    Ok(code)
+}
+
+/// Does everything that was agreed to. `installing` is called before packages
+/// are installed. Returns the name of the unpack, for `undo`.
+fn put_in_place(
+    out: &mut impl Write,
+    bundle: &Bundle,
+    plan: &UnpackPlan,
+    state: &StateDir,
+    installing: impl FnOnce(),
+) -> Result<(ExitCode, String)> {
     writeln!(out)?;
     let mut last = None;
-    let id = plan.apply(&bundle, &mut |stage| {
+    let id = plan.apply(bundle, &mut |stage| {
         if last.replace(stage) != Some(stage) {
             // The work goes on, even when nobody is reading any more.
             let _ = writeln!(out, "{}", output::stage(stage));
@@ -349,12 +444,14 @@ fn unpack(out: &mut impl Write, arguments: UnpackArguments) -> Result<ExitCode> 
         Error::RollbackFailed { .. } | Error::Busy | Error::Interrupted => e.into(),
         e => anyhow!(e).context("unpacking stopped, and everything is as it was before"),
     })?;
-    let code = match setup {
-        Some(setup) => set_up(out, setup, &plan.missing_programs, &options.state)?,
+    let code = match &plan.setup {
+        Some(setup) => {
+            installing();
+            set_up(out, setup, &plan.missing_programs, state)?
+        }
         None => ExitCode::SUCCESS,
     };
-    output::unpacked(out, &plan, &id)?;
-    Ok(code)
+    Ok((code, id))
 }
 
 fn undo(out: &mut impl Write, id: Option<&str>, yes: bool) -> Result<()> {
@@ -370,19 +467,7 @@ fn undo(out: &mut impl Write, id: Option<&str>, yes: bool) -> Result<()> {
 }
 
 fn pack(out: &mut impl Write, arguments: PackArguments) -> Result<()> {
-    let plan = pack::plan(&PackOptions {
-        scan: ScanOptions {
-            path: arguments.path,
-            agents: AgentRoots::from_env()?,
-            env: !arguments.no_env,
-            sessions: !arguments.no_sessions,
-            libraries: !arguments.light && !arguments.no_libraries,
-            ignored: !arguments.light,
-            full_history: !arguments.light || arguments.full_history,
-            include: arguments.include,
-        },
-        limits: limits(arguments.max_files, arguments.max_size),
-    })?;
+    let plan = pack::plan(&arguments.select.into_options()?)?;
     let path = plan
         .output_path(arguments.output.as_deref(), arguments.force)
         .map_err(|e| match e {

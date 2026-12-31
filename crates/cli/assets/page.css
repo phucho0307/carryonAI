@@ -1,0 +1,51 @@
+:root {
+  --back: #f6f5f2; --card: #fff; --text: #1d1c1a; --soft: #6a6760; --line: #dedbd3;
+  --main: #1f6f54; --on-main: #fff; --bad: #a3271f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #171614; --card: #211f1d; --text: #efece6; --soft: #a5a097; --line: #3a3733;
+    --main: #63c29f; --on-main: #10241c; --bad: #ff9b90;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px;
+  background: var(--back); color: var(--text); font: 17px/1.5 system-ui, sans-serif;
+}
+main {
+  width: 100%; max-width: 640px; padding: 32px; text-align: center;
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+}
+h1 { margin: 0 0 8px; font-size: 28px; line-height: 1.2; text-wrap: balance; overflow-wrap: anywhere; }
+p { margin: 0 0 16px; color: var(--soft); white-space: pre-line; overflow-wrap: anywhere; }
+#problem { color: var(--bad); }
+#qr {
+  display: block; margin: 8px auto 20px; width: min(100%, 62vh); aspect-ratio: 1;
+  image-rendering: pixelated; border-radius: 8px;
+}
+video {
+  display: block; width: 100%; aspect-ratio: 4 / 3; margin: 8px 0 20px; object-fit: cover;
+  background: #000; border-radius: 12px; transform: scaleX(-1);
+}
+.code { font: 17px/1.6 ui-monospace, monospace; color: var(--text); user-select: all; }
+summary { cursor: pointer; color: var(--soft); }
+details p { margin: 12px 0 0; }
+label { display: block; margin-bottom: 8px; color: var(--soft); text-align: left; }
+form { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+label { grid-column: 1 / -1; }
+input, button { font: inherit; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--line); }
+input { min-width: 0; background: var(--back); color: var(--text); }
+button { background: transparent; color: var(--text); cursor: pointer; }
+button.main { background: var(--main); border-color: var(--main); color: var(--on-main); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+.buttons { display: flex; gap: 12px; justify-content: center; margin: 8px 0 20px; }
+.buttons button { min-width: 120px; }
+progress { width: 100%; height: 12px; accent-color: var(--main); }
+pre {
+  margin: 16px 0 0; padding: 16px; max-height: 45vh; overflow: auto; text-align: left;
+  background: var(--back); border: 1px solid var(--line); border-radius: 12px;
+  font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+}

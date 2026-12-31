@@ -7,8 +7,9 @@ use std::path::Path;
 
 use age::DecryptError;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::hash::Hashed;
+use crate::hash::{Hashed, hex};
 use crate::manifest::{Entry, FORMAT_VERSION, MANIFEST_NAME, Manifest};
 use crate::pack::Limits;
 use crate::passphrase::Passphrase;
@@ -32,6 +33,26 @@ pub struct Bundle {
     limits: Limits,
 }
 
+/// The list of contents alone. It passed the same checks as the one in a bundle.
+#[derive(Debug)]
+pub struct Listing {
+    manifest: Manifest,
+    hash: String,
+}
+
+impl Listing {
+    pub(crate) fn read(json: &[u8], limits: Limits) -> Result<Self> {
+        Ok(Self {
+            manifest: parse(json, limits)?,
+            hash: hex(&Sha256::digest(json)),
+        })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
 fn refuse(reason: impl Into<String>) -> Error {
     Error::UnsafeBundle(reason.into())
 }
@@ -40,6 +61,17 @@ impl Bundle {
     /// Decrypts and checks the whole file. Writes nothing to disk.
     pub fn open(path: &Path, passphrase: Passphrase, limits: Limits) -> Result<Self> {
         let file = File::open(path).map_err(Error::io("open", path))?;
+        Self::from_file(file, path, passphrase, limits)
+    }
+
+    /// The same for a file without a usable name. `path` is only for messages.
+    pub(crate) fn from_file(
+        mut file: File,
+        path: &Path,
+        passphrase: Passphrase,
+        limits: Limits,
+    ) -> Result<Self> {
+        file.rewind().map_err(Error::DamagedBundle)?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return Err(Error::NotABundle(path.to_path_buf()));
         }
@@ -57,6 +89,11 @@ impl Bundle {
             manifest_hash,
             limits,
         })
+    }
+
+    /// Whether this is the bundle that the list came from.
+    pub(crate) fn has_list(&self, list: &Listing) -> bool {
+        self.manifest_hash == list.hash
     }
 
     pub(crate) fn limits(&self) -> Limits {

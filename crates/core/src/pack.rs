@@ -19,6 +19,7 @@ use crate::passphrase::Passphrase;
 use crate::paths::PathStyle;
 use crate::project::{Project, canonical};
 use crate::scan::{ScanOptions, ScanReport, scan_project};
+use crate::state::StateDir;
 use crate::warning::{Warning, WarningCode, list};
 use crate::{BUNDLE_EXTENSION, Error, Result, VERSION, entry_path};
 
@@ -133,7 +134,13 @@ impl PackPlan {
             .prefix(&format!(".{BUNDLE_EXTENSION}-"))
             .tempfile_in(folder)
             .map_err(Error::io("create a file in", folder))?;
-        write_bundle(file.as_file_mut(), passphrase, &manifest, items)?;
+        write_bundle(
+            file.as_file_mut(),
+            passphrase,
+            &to_json(&manifest)?,
+            &manifest,
+            items,
+        )?;
         // The patches and the copied files must describe the same moment.
         self.check_unchanged(Some(file.path()))?;
         let written = file.as_file().sync_all();
@@ -154,6 +161,22 @@ impl PackPlan {
             entries: manifest.entries.len(),
             inside_project: canonical(output)?.starts_with(self.git.root()),
         })
+    }
+
+    /// Creates the encrypted file without a name, so that it is gone when it is
+    /// closed. Also returns the list of contents.
+    pub(crate) fn write_unnamed(
+        &self,
+        state: &StateDir,
+        passphrase: &Passphrase,
+    ) -> Result<(File, Vec<u8>)> {
+        self.check_unchanged(None)?;
+        let (manifest, items) = self.collect()?;
+        let json = to_json(&manifest)?;
+        let mut file = state.unnamed_file()?;
+        write_bundle(&mut file, passphrase, &json, &manifest, items)?;
+        self.check_unchanged(None)?;
+        Ok((file, json))
     }
 
     /// Compares Git's view of the project with the plan. `own` is the unfinished
@@ -430,9 +453,14 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
     false
 }
 
+fn to_json(manifest: &Manifest) -> Result<Vec<u8>> {
+    serde_json::to_vec(manifest).map_err(|e| Error::WriteBundle(io::Error::other(e)))
+}
+
 fn write_bundle(
     file: &mut File,
     passphrase: &Passphrase,
+    json: &[u8],
     manifest: &Manifest,
     items: Vec<Item>,
 ) -> Result<()> {
@@ -446,9 +474,7 @@ fn write_bundle(
     let compressed = zstd::Encoder::new(encrypted, 0).map_err(Error::WriteBundle)?;
     let mut tar = tar::Builder::new(compressed);
 
-    let json = serde_json::to_vec(manifest).map_err(|e| Error::WriteBundle(io::Error::other(e)))?;
-    append(&mut tar, MANIFEST_NAME, json.len() as u64, false, &json[..])
-        .map_err(Error::WriteBundle)?;
+    append(&mut tar, MANIFEST_NAME, json.len() as u64, false, json).map_err(Error::WriteBundle)?;
     for (mut item, entry) in items.into_iter().zip(&manifest.entries) {
         let name = item.name();
         let (reader, _) = item.open()?;
@@ -485,4 +511,11 @@ fn append(
     header.set_mode(if executable { 0o700 } else { 0o600 });
     header.set_mtime(0);
     tar.append_data(&mut header, path, data)
+}
+
+/// A bundle without files, for tests.
+#[cfg(test)]
+pub(crate) fn write_empty(file: &mut File, passphrase: &Passphrase, json: &[u8]) -> Result<()> {
+    let manifest = serde_json::from_slice(json).unwrap();
+    write_bundle(file, passphrase, json, &manifest, Vec::new())
 }

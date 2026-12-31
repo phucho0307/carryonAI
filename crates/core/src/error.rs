@@ -154,6 +154,33 @@ pub enum Error {
     NotAnEnvironment(String),
     #[error("there is no project from {APP_NAME} in this folder")]
     NoSetup,
+    #[error("this computer is not connected to a network")]
+    NoNetwork,
+    #[error("this is not a code from '{APP_NAME} send', or it has a typing mistake")]
+    InvalidCode,
+    #[error("the other computer has a newer version of {APP_NAME}. Update {APP_NAME} here first")]
+    NewerCode,
+    #[error(
+        "the other computer is not in the same network. Connect both to the same Wi-Fi, and try \
+         again"
+    )]
+    OtherNetwork,
+    #[error(
+        "the other computer did not answer. Check that both are in the same Wi-Fi, that \
+         '{APP_NAME} send' still runs there, and that its firewall lets {APP_NAME} through. Guest \
+         networks often keep computers apart"
+    )]
+    Unreachable,
+    #[error("the connection to the other computer ended")]
+    ConnectionLost,
+    #[error("the other computer said no")]
+    Refused,
+    #[error("the other computer is already sending to someone else")]
+    AlreadySending,
+    #[error("nobody used the code in time")]
+    CodeExpired,
+    #[error("the encrypted connection could not be set up")]
+    Encryption,
     #[error("could not write the bundle")]
     WriteBundle(#[source] io::Error),
 }

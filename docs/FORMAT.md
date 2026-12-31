@@ -114,3 +114,31 @@ invisible characters that some systems ignore. A file may not also be the folder
 At most 200,000 files, links, and empty folders, and 10 GiB before compression, unless the user allows more. The same limits
 apply to the files that come out of the Git history, which can be much larger. The manifest
 may have at most 128 MiB. A single line of a chat may have at most 256 MiB.
+
+## Sending over the local network
+
+`carryon send` sends the same format. Its passphrase is the secret from the code, as 32 hexadecimal
+digits.
+
+The QR code holds `CARRYON:` and these bytes in Crockford's Base32, filled with zero bits at the end:
+
+| Bytes | |
+|---|---|
+| 1 | Version, now 1 |
+| 2 | Port, with the high byte first |
+| 16 | Start of the SHA-256 of the sender's certificate |
+| 16 | Secret |
+| 4 to 12 | One to three IPv4 addresses of the sender |
+| 1 | First byte of the SHA-256 of everything before |
+
+The connection is TLS 1.3 with the application protocol `carryon/1`. Messages are JSON after their
+length in 2 bytes, at most 4096 bytes long:
+
+1. The receiver sends `hello` with its `name` and a `proof`: the SHA-256 of `carryon proof 1`, a zero
+   byte, and the secret, in hexadecimal.
+2. The sender answers `list` with a `size`, followed by `manifest.json`, or `no`.
+3. The receiver answers `send`, `nothing-new`, or `no`.
+4. The sender answers `bundle` with a `size`, followed by the encrypted bundle. The receiver ends with
+   `received`. The `manifest.json` in the bundle must be the one from step 2.
+
+While a person decides, a side sends `wait` every 2 seconds.

@@ -68,6 +68,13 @@ impl StateDir {
         self.path.join("projects").join(format!("{name}.json"))
     }
 
+    /// A file for data that is on its way. Only the current user can open it,
+    /// and the system deletes it, even after a crash.
+    pub(crate) fn unnamed_file(&self) -> Result<File> {
+        create_private_dir(&self.path)?;
+        tempfile::tempfile_in(&self.path).map_err(Error::io("create a file in", &self.path))
+    }
+
     /// Whether an unpack stopped halfway. Changes nothing.
     pub(crate) fn is_interrupted(&self) -> Result<bool> {
         let unpacks = self.path.join("unpacks");

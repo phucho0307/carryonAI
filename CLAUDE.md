@@ -11,6 +11,9 @@ they win. If a request would weaken them, say so and propose something safer.
 - Never discard or overwrite work on the target without a backup that `undo` restores.
 - No network calls before the user confirms. After that only `git clone`, tools from their official
   servers with a checksum, and the project's own package managers. Show all of it in the plan.
+- `send` and `receive` talk to one computer in the local network and never to the internet. The other
+  side has to prove that it has the code from the screen, and nothing about the project leaves before
+  a yes on the sender. The code is a secret: never log it, and never accept it as an argument.
 - Tests use temporary folders and invented data only, never the real home folder.
 - `crates/core` never prints, prompts, or exits. Those belong in `crates/cli`.
 - Before each commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,

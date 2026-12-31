@@ -9,7 +9,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::agent::{AgentAdapter, AgentKind, AgentRoots};
-use crate::bundle::Bundle;
+use crate::bundle::{Bundle, Listing};
 use crate::entry_path::collision_key;
 use crate::fsutil::{changed_recently, is_folder, look};
 use crate::git::{Git, GitState, Remote};
@@ -387,7 +387,21 @@ impl Write for Compare {
 /// even temporary files, because the user has not agreed to anything yet. What
 /// needs unpacked Git data is checked later, before the target is changed.
 pub fn plan(bundle: &Bundle, options: &UnpackOptions) -> Result<UnpackPlan> {
-    let manifest = bundle.manifest();
+    let plan = make_plan(bundle.manifest(), Some(bundle), options)?;
+    plan.ok_or(Error::UnsafeBundle("it cannot be compared".into()))
+}
+
+/// The same with only the list of contents. `None` when chats that are already
+/// here must be compared, which needs the bundle.
+pub fn plan_from_list(list: &Listing, options: &UnpackOptions) -> Result<Option<UnpackPlan>> {
+    make_plan(list.manifest(), None, options)
+}
+
+fn make_plan(
+    manifest: &Manifest,
+    bundle: Option<&Bundle>,
+    options: &UnpackOptions,
+) -> Result<Option<UnpackPlan>> {
     // Its half-done changes would otherwise look like work of the user.
     if options.state.is_interrupted()? {
         return Err(Error::Interrupted);
@@ -406,24 +420,36 @@ pub fn plan(bundle: &Bundle, options: &UnpackOptions) -> Result<UnpackPlan> {
         Target::Folder => return Err(Error::TargetNotARepository(planner.target)),
     };
     planner.look_at_chats()?;
-    bundle.read(|entry, data| match entry.kind {
+    let mut unknown = false;
+    let mut look_at = |entry: &Entry, data: Option<&mut dyn BufRead>| match entry.kind {
         EntryKind::GitBundle
         | EntryKind::StagedPatch
         | EntryKind::UnstagedPatch
         | EntryKind::Library => Ok(()),
-        EntryKind::Session => planner.compare_chat_file(entry, data),
+        EntryKind::Session => {
+            unknown |= !planner.compare_chat_file(entry, data)?;
+            Ok(())
+        }
         EntryKind::Memory => planner.compare_memory(entry),
         EntryKind::Untracked | EntryKind::Env | EntryKind::Included => {
             planner.compare_project_file(entry)
         }
-    })?;
+    };
+    match bundle {
+        Some(bundle) => bundle.read(|entry, data| look_at(entry, Some(data)))?,
+        None => manifest.entries.iter().try_for_each(|e| look_at(e, None))?,
+    }
+    if unknown {
+        return Ok(None);
+    }
     planner.decide_chats(bundle)?;
     planner.finish_files()?;
     if options.code {
         planner.plan_libraries(&found, &code)?;
         planner.plan_folders(&found);
     }
-    Ok(planner.finish(matches!(found, Target::New), code, repo))
+    let is_new = matches!(found, Target::New);
+    Ok(Some(planner.finish(is_new, code, repo)))
 }
 
 fn new_code(manifest: &Manifest) -> CodePlan {
@@ -779,9 +805,11 @@ impl<'a> Planner<'a> {
         compare.finish().map_err(Error::io("read", name))
     }
 
-    fn compare_chat_file(&mut self, entry: &Entry, data: &mut dyn BufRead) -> Result<()> {
+    /// Returns whether it could be compared. Without `data` that only works
+    /// when nothing is here.
+    fn compare_chat_file(&mut self, entry: &Entry, data: Option<&mut dyn BufRead>) -> Result<bool> {
         let Some((path, (kind, session))) = self.owners.get_key_value(entry.path.as_str()) else {
-            return Ok(());
+            return Ok(true);
         };
         let (path, kind, session) = (*path, *kind, *session);
         let adapter = self.adapter(kind)?;
@@ -792,12 +820,17 @@ impl<'a> Planner<'a> {
             _ => usual,
         };
         let place = place.ok_or_else(|| Error::UnsafeBundle("a chat file has no place".into()))?;
-        let (found, hash) = self.compare(kind, &place, None, data)?;
+        let (found, hash) = match data {
+            Some(data) => self.compare(kind, &place, None, data)?,
+            None if self.existing(kind, &place)?.is_some() => return Ok(false),
+            // The hash only matters when something else is here.
+            None => (Found::Missing, [0; 32]),
+        };
         self.compared.insert(path, ChatFile { found, hash, place });
-        Ok(())
+        Ok(true)
     }
 
-    fn decide_chats(&mut self, bundle: &Bundle) -> Result<()> {
+    fn decide_chats(&mut self, bundle: Option<&Bundle>) -> Result<()> {
         let manifest = self.manifest;
         // First the chats that went on differently on both computers: find
         // their new places, and compare again if something is there.
@@ -813,7 +846,7 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        if !copies.is_empty() {
+        if let (false, Some(bundle)) = (copies.is_empty(), bundle) {
             bundle.read(|entry, data| {
                 let Some((path, (kind, session, new_id))) = copies.get_key_value(&*entry.path)
                 else {

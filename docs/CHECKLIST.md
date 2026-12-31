@@ -10,14 +10,14 @@ that is on GitHub, not your most important one. It takes about 15 minutes.
 2. [ ] Change one file without committing, and make one commit without pushing.
 3. [ ] Run `carryon scan`. It shows the chat, the change, the commit, your libraries, and the names
    of your env files, but none of their values.
-4. [ ] Run `carryon pack` and write the passphrase down.
-5. [ ] Move the `.carryon` file to laptop B.
+4. [ ] Connect both laptops to the same Wi-Fi, and run `carryon send`. A page with a QR code opens. If
+   the computer asks whether `carryon` may accept connections, allow it.
 
 **On laptop B**, with Claude Code installed and logged in
 
-6. [ ] Run `carryon unpack <file> --to <new folder> --dry-run`. The plan looks right, and the new
-   folder does not exist.
-7. [ ] Run the same without `--dry-run` and answer `y`.
+5. [ ] In the folder with your projects, run `carryon receive`. A page opens and asks for the camera.
+6. [ ] Point the camera at laptop A. Laptop A asks whether to send to laptop B. Press **Send**.
+7. [ ] Laptop B shows the list, and the project folder does not exist yet. Press **Agree**.
 8. [ ] In the new folder, `git status` and `git log` show the change and the commit from step 2.
 9. [ ] It says "Everything is ready". The app starts with the command that was shown, or with your
    usual one, without installing anything yourself.
@@ -28,14 +28,22 @@ that is on GitHub, not your most important one. It takes about 15 minutes.
 
 **Undo**
 
-13. [ ] Unpack into another new folder, do not open the chat, and run `carryon undo`. The folder and
-    the chat are gone.
+13. [ ] Send it again, with `carryon receive --to <another new folder>`. Do not open the chat, and run
+    `carryon undo`. The new folder is gone, and the first one is still there.
+
+**Without Wi-Fi**
+
+14. [ ] On laptop A, run `carryon pack` and write the passphrase down. Move the file to laptop B, and run
+    `carryon unpack <file> --to <a third new folder>`.
 
 If a step fails, write down the step, both systems, and the versions from `claude --version`,
 `codex --version`, and `carryon --version`. Please do not share the `.carryon` file or a chat.
 
 ## Still to test on real laptops
 
+- The camera in Safari, Edge, and Firefox, and with bright screens. If Safari does not allow it, type
+  the code, or open the link in Chrome or Firefox
+- Sending over real Wi-Fi, with the firewalls of macOS and Windows, and how fast it is
 - macOS and Windows with real chats, and moving between two different systems
 - Real accounts, and the interactive screens of both tools
 - Chats with subagents, saved tool results, and memory

@@ -356,21 +356,11 @@ impl Work<'_> {
         let trees = git.load(self.manifest, &self.git_files, self.limits, None)?;
         let names = self.project_names();
         git.check_overlap(&trees.files, names.iter().map(String::as_str))?;
+        // Git needs its rules for line endings before it writes the other files,
+        // also when they are not committed yet.
+        let mut own = self.write_own_files(&project, is_attributes)?;
         git.fill(self.manifest, &trees)?;
-
-        let mut own = Vec::new();
-        for entry in &self.manifest.entries {
-            let (Some(place), Some(staged)) = (entry.project_path(), self.staged.get(&entry.path))
-            else {
-                continue;
-            };
-            for step in missing_dirs(project.join(place).parent().unwrap_or(&project), false) {
-                step.run(&self.dir, &self.id)?;
-            }
-            let write = write_file(entry, staged, &project, place, None);
-            write.run(&self.dir, &self.id, entry.kind == EntryKind::Env)?;
-            own.push((place.to_owned(), staged.sha256.clone()));
-        }
+        own.extend(self.write_own_files(&project, |place| !is_attributes(place))?);
 
         for folder in &self.manifest.folders {
             for step in missing_dirs(&project.join(folder), false) {
@@ -396,6 +386,32 @@ impl Work<'_> {
         go_on(progress, Stage::Writing)?;
         let step = &self.journal.steps[self.journal.steps.len() - 1];
         step.run(&self.dir, &self.id)
+    }
+
+    /// Writes the files of a new project that are not in Git. Returns their
+    /// places and hashes.
+    fn write_own_files(
+        &self,
+        project: &Path,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String)>> {
+        let mut own = Vec::new();
+        for entry in &self.manifest.entries {
+            let (Some(place), Some(staged)) = (entry.project_path(), self.staged.get(&entry.path))
+            else {
+                continue;
+            };
+            if !wanted(place) {
+                continue;
+            }
+            for step in missing_dirs(project.join(place).parent().unwrap_or(project), false) {
+                step.run(&self.dir, &self.id)?;
+            }
+            let write = write_file(entry, staged, project, place, None);
+            write.run(&self.dir, &self.id, entry.kind == EntryKind::Env)?;
+            own.push((place.to_owned(), staged.sha256.clone()));
+        }
+        Ok(own)
     }
 
     /// Makes the backups, and lists the steps for single files.
@@ -536,6 +552,10 @@ fn find<'a>(
         .iter()
         .find(|a| write.base == Base::Agent(a.kind()));
     found.map(AsRef::as_ref).ok_or(Error::ChangedSincePlan)
+}
+
+fn is_attributes(place: &str) -> bool {
+    place.rsplit('/').next() == Some(".gitattributes")
 }
 
 fn write_file(

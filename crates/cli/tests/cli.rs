@@ -592,3 +592,39 @@ fn a_name_from_elsewhere_does_not_choose_a_hidden_folder() {
     sender.kill().unwrap();
     sender.wait().unwrap();
 }
+
+#[test]
+fn new_rules_for_line_endings_count_from_the_start() {
+    let one = Lab::with_repo();
+    one.write("web/a.txt", "1\n2\n");
+    one.commit("a");
+    // Not committed yet.
+    one.write("web/.gitattributes", "* -text\n");
+    one.pack();
+
+    let two = Lab::new();
+    two.receive(&one);
+    let config = "[core]\n\tautocrlf = true\n";
+    fs::write(two.base.join("gitconfig"), config).unwrap();
+    let args = [
+        "unpack",
+        "../out.carryon",
+        "--to",
+        "../new",
+        "--yes",
+        "--passphrase-stdin",
+    ];
+    let out = carryon_with_input(&two, &args, PASSPHRASE);
+    assert!(out.status.success(), "{}", text(&out));
+    let target = two.base.join("new");
+    let read = |name| fs::read_to_string(target.join(name)).unwrap();
+    assert_eq!(read("web/a.txt"), "1\n2\n");
+    let status = two.git_in(
+        &target,
+        &["-c", "core.autocrlf=true", "status", "--porcelain"],
+    );
+    assert_eq!(status, "?? web/.gitattributes");
+    let out = carryon(&two, &["undo", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!target.exists());
+}

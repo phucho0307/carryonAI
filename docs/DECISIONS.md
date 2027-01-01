@@ -6,9 +6,11 @@ decided afterwards. Where they differ, this file wins.
 ## Scope
 
 - **Codex chats are in scope**, next to Claude Code. The original request left them out.
-- **Directly over the local network, with a QR code.** The owner asked for this. `carryon send` shows
-  the code, `carryon receive` scans it, and both people agree. The encrypted file from before stays
-  for computers that are not in the same network. There is no cloud and no server in between.
+- **Directly over the local network, with a number of 6 digits.** The owner asked for this.
+  `carryon send` shows the number, it is typed after `carryon receive`, and both people agree. It was a
+  QR code first, but holding one laptop in front of the camera of the other is awkward. The encrypted
+  file from before stays for computers that are not in the same network. There is no cloud and no
+  server in between.
 - **Run on demand.** You run a command on each computer when you switch. There is no
   background sync. Chats that changed on both computers are both kept.
 
@@ -71,23 +73,41 @@ decided afterwards. Where they differ, this file wins.
 ## Sending over the local network
 
 - What is sent is the same encrypted bundle that `pack` writes, with a random secret of 128 bits as its
-  passphrase. The secret is only in the code on the screen and is never sent.
-- Around it is a TLS 1.3 connection. The sender makes a new certificate each time, and the code holds
-  the start of its SHA-256, so the receiver only talks to that computer. The receiver proves that it
-  has the code with a hash of the secret.
-- The person at the sender is asked after the other computer has shown the code, and sees its name.
-  Someone could have photographed the screen. This is instead of a question at the start, so it is not
-  one more click. After a no, the code is dead. It also ends after 15 minutes without use.
+  passphrase. The receiver gets the secret with the bundle, after both people agreed.
+- Around it is a TLS 1.3 connection with a new certificate each time. It can lead to anyone until both
+  sides have shown that they know the number, so nothing else goes through it before, not even the name
+  of a computer.
+- **OPAQUE checks the number**, because 6 digits are easy to guess for someone who can try them alone.
+  With it, every guess needs a new connection. The result only fits this one TLS connection, so nobody
+  in the middle can pass it on.
+- **After 3 wrong numbers everything stops, on both sides.** On the sender, a try counts as soon as it
+  has answered, also when the visitor leaves then, because the answer is enough to check one guess. On
+  the receiver, every answer that does not fit counts, because it can come from someone who only
+  pretends to send. The cost is that anyone in the network can use up the tries. That was chosen over
+  more guesses.
+- It is the crate `opaque-ke`, because it is the only one found for this that outside experts have
+  audited (NCC Group, 2021, for WhatsApp). The crate `spake2` would be simpler, but has no audit.
+  OPAQUE is made for websites with many users, so the sender plays a website with one.
+- `opaque-ke` brings an old `crypto-bigint` with a known weakness (RUSTSEC-2026-0387), for curves that
+  are not used here. None of it ends up in the program, which a test checks. So `cargo audit` has an
+  exception for it, until `opaque-ke` has a newer one.
+- The receiver finds the sender with a broadcast to its local networks on UDP ports 47815 to 47817.
+  This needs no other package, and no service of the system. The answer only has a port and a random
+  number, and is never longer than the question. Where broadcasts are blocked, `--from` takes the
+  address that the sender shows. An address is not a secret, so it may be an argument.
+- With two senders in the network, the number is tried at both. With more, the person has to choose
+  with `--from`, because every try also counts at the others.
+- The person at the sender is asked after the other computer has shown the number, and sees its name.
+  Someone could have seen the screen. This is instead of a question at the start, so it is not one more
+  click. After a no, the number is dead. It also ends after 15 minutes without use.
 - The list of contents goes first, so the receiver shows the whole plan and asks before anything else
   is copied. Only when a chat is already there, the bundle is needed to compare them. Then it is copied
   first, still encrypted, into a file without a name that the system deletes.
-- The receiver only connects to addresses in local networks, so a wrong code cannot send it to the
-  internet. The sender only listens on its own local addresses, at a random port, and only while
-  `carryon send` runs.
-- Camera and buttons are a page in the browser, because a terminal has no camera. A small server on
-  this computer shows it. It only answers `localhost`, its link works once, and pages from elsewhere
-  are refused. If the link is opened a second time, everything stops. Pictures from the camera only go
-  to this server and are not kept.
+- The receiver only connects to addresses in local networks, so nobody can send it to the internet. The
+  sender only listens on its own local addresses, at a random port, and only while `carryon send` runs.
+- The number and the buttons are on a page in the browser, which is easier to read than a terminal. A
+  small server on this computer shows it. It only answers `localhost`, its link works once, and pages
+  from elsewhere are refused. If the link is opened a second time, everything stops.
 - When no folder was given, the project goes into a folder with its name in the current one. Hidden
   names are refused, because the name comes from the other computer.
 - Only IPv4 for now.

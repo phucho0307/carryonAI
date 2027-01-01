@@ -1,19 +1,21 @@
 //! Sends a project directly to a computer in the same network. Whoever sees
-//! the code on the screen of the sender can ask for the project, and the
+//! the number on the screen of the sender can ask for the project, and the
 //! person at the sender allows it.
 //!
-//! The connection is encrypted, and so is the bundle in it, with a secret that
-//! is only in the code and never sent.
+//! The connection is encrypted. Before anything else goes through it, both
+//! computers show that they know the number, without saying it. A number is
+//! easy to guess with many tries, so there are only a few.
 
-mod code;
+mod nearby;
+mod number;
 mod secure;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,36 +23,57 @@ use if_addrs::{IfAddr, Ifv4Addr};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 
-pub use self::code::Code;
-use self::code::MAX_ADDRESSES;
-use self::secure::{Client, Server};
+use self::nearby::{Beacon, Nearby};
+pub use self::number::Number;
+use self::number::{Key, Lock, unhex};
+use self::secure::{Client, INTRODUCTION, PATIENCE, Server};
 use crate::bundle::{Bundle, Listing, MAX_MANIFEST};
-use crate::hash::{hash_text, hex};
+use crate::hash::hex;
 use crate::manifest::Manifest;
 use crate::pack::{Limits, PackPlan};
 use crate::passphrase::Passphrase;
 use crate::state::StateDir;
 use crate::{Error, Result};
 
-/// How long a code works when nobody uses it.
-const CODE_LIFETIME: Duration = Duration::from_mins(15);
+/// How long a number works when nobody uses it.
+const LIFETIME: Duration = Duration::from_mins(15);
+/// Wrong numbers, on either side, until everything stops. With a million
+/// numbers, a stranger has a chance of 1 in 333,333, and then still needs the
+/// yes of a person.
+pub const MAX_WRONG: u32 = 3;
+/// With more senders than this, the person has to say which one it is. The
+/// number is tried at every one, and a wrong one also counts there.
+const MAX_SENDERS: usize = 2;
+/// How long to look for the sender.
+const SEARCH: Duration = Duration::from_secs(12);
+/// More are not useful, and every one is tried.
+const MAX_ADDRESSES: usize = 4;
 /// How often a side that waits for its person says that it is still there.
 const TICK: Duration = Duration::from_secs(2);
 const PAUSE: Duration = Duration::from_millis(100);
-/// Time for a computer to show that it knows the code.
-const INTRODUCTION: Duration = Duration::from_secs(10);
 const MAX_STRANGERS: usize = 16;
 const CONNECT: Duration = Duration::from_secs(4);
 const MAX_MESSAGE: usize = 4096;
 const MAX_NAME: usize = 60;
 const CHUNK: usize = 1 << 17;
 
-#[derive(Debug, Serialize, Deserialize)]
+// Without `Debug`, because there are secrets in it.
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "kebab-case")]
 enum Message {
-    /// The receiver knows the code.
+    /// Both sides begin with this, the receiver first. What the sender says
+    /// already shows that it knows the number.
     Hello {
+        start: String,
+    },
+    /// Shows that the receiver knows it too.
+    Proof {
         proof: String,
+    },
+    /// The receiver noticed that the numbers are different.
+    WrongNumber,
+    /// What the receiver is called. Only for a sender that knows the number.
+    Name {
         name: String,
     },
     /// Still waiting for the person.
@@ -65,9 +88,10 @@ enum Message {
     NothingNew,
     /// The receiver wants the bundle.
     Send,
-    /// The bundle follows.
+    /// The bundle follows. It is encrypted with this.
     Bundle {
         size: u64,
+        secret: String,
     },
     Received,
 }
@@ -142,10 +166,8 @@ fn interfaces() -> Vec<(String, Ifv4Addr)> {
         .collect()
 }
 
-/// The addresses of this computer that another one can probably reach, best
-/// first.
-pub fn local_addresses() -> Result<Vec<Ipv4Addr>> {
-    // Networks inside this computer, or to somewhere far away.
+/// Whether this is a network inside this computer, or to somewhere far away.
+fn is_virtual(interface: &str) -> bool {
     const VIRTUAL: [&str; 17] = [
         "docker",
         "br-",
@@ -165,6 +187,13 @@ pub fn local_addresses() -> Result<Vec<Ipv4Addr>> {
         "zt",
         "ppp",
     ];
+    let name = interface.to_lowercase();
+    VIRTUAL.iter().any(|v| name.starts_with(v))
+}
+
+/// The addresses of this computer that another one can probably reach, best
+/// first.
+pub fn local_addresses() -> Result<Vec<Ipv4Addr>> {
     // Only asks the system which address it would use. This sends nothing.
     let usual = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .and_then(|s| {
@@ -176,10 +205,8 @@ pub fn local_addresses() -> Result<Vec<Ipv4Addr>> {
         .into_iter()
         .filter(|(_, a)| !a.ip.is_loopback() && !a.ip.is_unspecified())
         .map(|(name, a)| {
-            let name = name.to_lowercase();
-            let is_virtual = VIRTUAL.iter().any(|v| name.starts_with(v));
             let is_usual = usual.as_ref().is_ok_and(|u| *u == IpAddr::V4(a.ip));
-            (is_virtual, !is_usual, a.ip)
+            (is_virtual(&name), !is_usual, a.ip)
         })
         .collect();
     found.sort_unstable();
@@ -191,8 +218,8 @@ pub fn local_addresses() -> Result<Vec<Ipv4Addr>> {
     Ok(found.into_iter().take(MAX_ADDRESSES).collect())
 }
 
-/// Whether the address belongs to a local network. A code must not be able to
-/// make this computer connect to a place in the internet.
+/// Whether the address belongs to a local network. Nobody must be able to make
+/// this computer connect to a place in the internet.
 fn is_near(address: Ipv4Addr, own: &[(String, Ifv4Addr)]) -> bool {
     let [a, b, ..] = address.octets();
     let is_shared = a == 100 && (64..128).contains(&b);
@@ -206,11 +233,11 @@ fn is_near(address: Ipv4Addr, own: &[(String, Ifv4Addr)]) -> bool {
 
 /// A project that is encrypted and ready to go. The file is gone when this is
 /// dropped.
-#[derive(Debug)]
 pub struct Package {
     file: File,
     size: u64,
     list: Vec<u8>,
+    /// What the bundle is encrypted with.
     secret: [u8; 16],
 }
 
@@ -235,7 +262,8 @@ impl Package {
         self.size
     }
 
-    /// Opens a port on these addresses. Nothing answers there without the code.
+    /// Opens a port on these addresses, and makes a new number. Nothing about the
+    /// project can be learned there without it.
     pub fn offer(self, addresses: &[Ipv4Addr]) -> Result<Offer> {
         let mut listeners: Vec<TcpListener> = Vec::new();
         let mut open = Vec::new();
@@ -249,28 +277,28 @@ impl Package {
                 continue;
             };
             port = local.port();
-            open.push(*address);
+            open.push(SocketAddrV4::new(*address, port));
             listeners.push(listener);
         }
         if listeners.is_empty() {
             return Err(Error::NoNetwork);
         }
-        let (config, fingerprint) = secure::server_config()?;
+        // Inside this computer there is nothing to look for.
+        let is_visible = open.iter().any(|a| !a.ip().is_loopback());
+        let number = Number::random()?;
         Ok(Offer {
-            code: Code {
-                addresses: open,
-                port,
-                fingerprint,
-                secret: self.secret,
-            },
+            lock: Arc::new(Lock::new(&number)?),
+            number,
+            address: open[0],
+            beacon: is_visible.then(|| Beacon::new(port)).flatten(),
             package: self,
             listeners,
-            config,
+            config: secure::server_config()?,
+            tries: Arc::new(Tries::default()),
         })
     }
 }
 
-/// What the bundle is encrypted with. It is never sent.
 fn passphrase(secret: [u8; 16]) -> Result<Passphrase> {
     Passphrase::from_user(hex(&secret))
 }
@@ -287,9 +315,13 @@ pub trait Host {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// The code can be used.
+    /// The number can be used.
     Waiting,
-    /// The connection ended early. The code still works.
+    /// Someone typed another number. So many more are allowed.
+    WrongNumber {
+        left: u32,
+    },
+    /// The connection ended early. The number still works.
     Lost,
     /// The other person is looking at the list.
     Deciding,
@@ -307,29 +339,90 @@ pub enum Outcome {
     NothingNew,
     /// The person at the other computer said no.
     Declined,
-    /// The person here said no. The code stops working, because someone else
+    /// The person here said no. The number stops working, because someone else
     /// has it.
     NotAllowed,
 }
 
-/// A project that waits for the computer that has the code.
-#[derive(Debug)]
+/// A project that waits for the computer where the number is typed.
 pub struct Offer {
     package: Package,
-    code: Code,
+    number: Number,
+    lock: Arc<Lock>,
+    address: SocketAddrV4,
     listeners: Vec<TcpListener>,
+    beacon: Option<Beacon>,
     config: Arc<ServerConfig>,
+    tries: Arc<Tries>,
 }
 
-/// A connection from a computer that has not shown the code yet.
+/// Counts wrong numbers.
+#[derive(Default)]
+struct Tries(Mutex<Count>);
+
+#[derive(Default)]
+struct Count {
+    wrong: u32,
+    /// Visitors who could still show the right number.
+    open: u32,
+}
+
+/// One number that someone may try. It counts as wrong unless it turns out to be
+/// right, whatever happens.
+struct Try<'a>(&'a Tries);
+
+impl Tries {
+    fn count(&self) -> MutexGuard<'_, Count> {
+        // The numbers are complete after every change.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wrong(&self) -> u32 {
+        self.count().wrong
+    }
+
+    /// `None` if there could be too many. Visitors who come at the same time do
+    /// not get more tries.
+    fn begin(&self) -> Option<Try<'_>> {
+        let mut count = self.count();
+        if count.wrong + count.open >= MAX_WRONG {
+            return None;
+        }
+        count.open += 1;
+        Some(Try(self))
+    }
+}
+
+impl Try<'_> {
+    fn was_right(self) {
+        self.0.count().open -= 1;
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Try<'_> {
+    fn drop(&mut self) {
+        let mut count = self.0.count();
+        count.open -= 1;
+        count.wrong += 1;
+    }
+}
+
+/// A connection from a computer that has not shown the number yet.
 struct Stranger {
     since: Instant,
     stream: TcpStream,
 }
 
 impl Offer {
-    pub fn code(&self) -> &Code {
-        &self.code
+    pub fn number(&self) -> &Number {
+        &self.number
+    }
+
+    /// For networks where the other computer does not find this one. Not a
+    /// secret.
+    pub fn address(&self) -> SocketAddrV4 {
+        self.address
     }
 
     /// Waits for the other computer, asks, and sends.
@@ -337,6 +430,7 @@ impl Offer {
         let (known, friends) = mpsc::channel::<(Server, String)>();
         let mut strangers: Vec<Stranger> = Vec::new();
         let mut since = Instant::now();
+        let mut seen = 0;
         host.event(Event::Waiting);
         loop {
             match friends.recv_timeout(PAUSE) {
@@ -350,8 +444,20 @@ impl Offer {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(Error::ConnectionLost),
             }
-            if since.elapsed() > CODE_LIFETIME {
-                return Err(Error::CodeExpired);
+            let wrong = self.tries.wrong();
+            if wrong >= MAX_WRONG {
+                return Err(Error::TooManyTries);
+            }
+            if wrong > seen {
+                seen = wrong;
+                let left = MAX_WRONG - wrong;
+                host.event(Event::WrongNumber { left });
+            }
+            if since.elapsed() > LIFETIME {
+                return Err(Error::NumberExpired);
+            }
+            if let Some(beacon) = &self.beacon {
+                beacon.answer();
             }
             strangers.retain(|s| {
                 let is_new = s.since.elapsed() < INTRODUCTION;
@@ -376,10 +482,11 @@ impl Offer {
                     stream: handle,
                 });
                 let config = Arc::clone(&self.config);
-                let proof = self.code.proof();
+                let lock = Arc::clone(&self.lock);
+                let tries = Arc::clone(&self.tries);
                 let known = known.clone();
                 thread::spawn(move || {
-                    if let Ok(friend) = get_to_know(config, stream, &proof) {
+                    if let Ok(friend) = get_to_know(config, stream, &lock, &tries) {
                         // Nobody is waiting any more when this fails.
                         let _ = known.send(friend);
                     }
@@ -413,7 +520,9 @@ impl Offer {
             _ => return Err(Error::ConnectionLost),
         }
         let total = self.package.size;
-        say(&mut to, &Message::Bundle { size: total })?;
+        let secret = hex(&self.package.secret);
+        let size = total;
+        say(&mut to, &Message::Bundle { size, secret })?;
         let file = &mut self.package.file;
         file.rewind().map_err(Error::WriteBundle)?;
         copy(
@@ -434,61 +543,128 @@ impl Offer {
     }
 }
 
-/// Waits until the other side proves that it knows the code.
+/// Waits until the other side shows that it knows the number.
 fn get_to_know(
     config: Arc<ServerConfig>,
     stream: TcpStream,
-    proof: &str,
+    lock: &Lock,
+    tries: &Tries,
 ) -> Result<(Server, String)> {
     let mut stream = secure::accept(config, stream)?;
-    let Message::Hello { proof: shown, name } = hear(&mut stream)? else {
+    let connection = secure::binding(&stream.conn)?;
+    let Message::Hello { start } = hear(&mut stream)? else {
         return Err(Error::ConnectionLost);
     };
-    // Comparing hashes takes a time that says nothing about the proof.
-    if hash_text(&shown) != hash_text(proof) {
-        return Err(Error::ConnectionLost);
+    // The answer is what a guess can be checked with, so it counts from here.
+    let one_try = tries.begin().ok_or(Error::TooManyTries)?;
+    let (visit, start) = lock.answer(&start, &connection)?;
+    say(&mut stream, &Message::Hello { start })?;
+    let Message::Proof { proof } = hear(&mut stream)? else {
+        return Err(Error::WrongNumber);
+    };
+    if !visit.accept(&proof) {
+        return Err(Error::WrongNumber);
     }
+    one_try.was_right();
+    let Message::Name { name } = hear(&mut stream)? else {
+        return Err(Error::ConnectionLost);
+    };
     Ok((stream, name.chars().take(MAX_NAME).collect()))
 }
 
-/// A project that the other computer is ready to send. Its list of contents is
-/// here and was checked.
+/// Looks for the computer that sends, and tries the number there.
 #[derive(Debug)]
-pub struct Incoming {
-    stream: Client,
-    code: Code,
-    list: Arc<Listing>,
-    limits: Limits,
+pub struct Receiver {
+    from: Option<SocketAddrV4>,
+    wrong: u32,
 }
 
-impl Incoming {
-    /// Connects to the computer that shows the code, and waits until the
-    /// person there agrees. `name` is what that person sees.
-    pub fn connect(code: &Code, name: &str, limits: Limits) -> Result<Self> {
-        let own = interfaces();
-        if own.iter().all(|(_, a)| a.ip.is_loopback()) && !code.addresses[0].is_loopback() {
-            return Err(Error::NoNetwork);
+impl Receiver {
+    /// With an address, only that computer is asked.
+    pub fn new(from: Option<SocketAddrV4>) -> Self {
+        Self { from, wrong: 0 }
+    }
+
+    /// Returns when a computer has shown that it knows the number too. After
+    /// [`MAX_WRONG`] wrong ones, this always fails.
+    pub fn connect(&mut self, number: &Number) -> Result<Partner> {
+        if self.wrong >= MAX_WRONG {
+            return Err(Error::TooManyTries);
         }
-        if !code.addresses.iter().all(|a| is_near(*a, &own)) {
-            return Err(Error::OtherNetwork);
-        }
-        let mut stream = code
-            .addresses
-            .iter()
-            .find_map(|address| {
-                let address = SocketAddr::from((*address, code.port));
-                let stream = TcpStream::connect_timeout(&address, CONNECT).ok()?;
-                let mut stream = secure::connect(stream, code.fingerprint).ok()?;
-                // Another device can have this address here.
-                stream.conn.complete_io(&mut stream.sock).ok()?;
-                Some(stream)
-            })
-            .ok_or(Error::Unreachable)?;
-        let hello = Message::Hello {
-            proof: code.proof(),
-            name: name.chars().take(MAX_NAME).collect(),
+        let found = match self.from {
+            Some(address) => {
+                let own = interfaces();
+                let is_alone = own.iter().all(|(_, a)| a.ip.is_loopback());
+                if is_alone && !address.ip().is_loopback() {
+                    return Err(Error::NoNetwork);
+                }
+                if !is_near(*address.ip(), &own) {
+                    return Err(Error::OtherNetwork);
+                }
+                vec![Nearby::at(address)]
+            }
+            None => nearby::find(SEARCH)?,
         };
-        say(&mut stream, &hello)?;
+        if found.len() > MAX_SENDERS {
+            return Err(Error::SeveralSenders);
+        }
+        let mut problem = Error::Unreachable;
+        for computer in found {
+            let stream = computer.addresses.iter().find_map(|address| {
+                let stream = TcpStream::connect_timeout(&(*address).into(), CONNECT).ok()?;
+                // Another device can have this address here.
+                secure::connect(stream).ok()
+            });
+            let Some(stream) = stream else {
+                continue;
+            };
+            match self.introduce(stream, number) {
+                Ok(stream) => return Ok(Partner { stream }),
+                Err(e) => problem = e,
+            }
+            if self.wrong >= MAX_WRONG {
+                return Err(Error::TooManyTries);
+            }
+        }
+        Err(problem)
+    }
+
+    fn introduce(&mut self, mut stream: Client, number: &Number) -> Result<Client> {
+        let connection = secure::binding(&stream.conn)?;
+        let (key, start) = Key::start(number)?;
+        say(&mut stream, &Message::Hello { start })?;
+        let Message::Hello { start } = hear(&mut stream)? else {
+            return Err(Error::ConnectionLost);
+        };
+        // Someone who only pretends to send learns from the reaction whether one
+        // guess was right. So it counts, whatever is wrong with it.
+        self.wrong += 1;
+        let proof = match key.finish(&start, &connection) {
+            Ok(proof) => proof,
+            Err(e) => {
+                // The other computer also understands a closed connection.
+                let _ = say(&mut stream, &Message::WrongNumber);
+                return Err(e);
+            }
+        };
+        say(&mut stream, &Message::Proof { proof })?;
+        self.wrong -= 1;
+        secure::prepare(&stream.sock, PATIENCE)?;
+        Ok(stream)
+    }
+}
+
+/// A computer that knows the number too.
+pub struct Partner {
+    stream: Client,
+}
+
+impl Partner {
+    /// Waits until the person there agrees. `name` is what that person sees.
+    pub fn ask(self, name: &str, limits: Limits) -> Result<Incoming> {
+        let mut stream = self.stream;
+        let name = name.chars().take(MAX_NAME).collect();
+        say(&mut stream, &Message::Name { name })?;
         let size = match hear_answer(&mut stream)? {
             Message::List { size } if size < MAX_MANIFEST => size,
             Message::List { .. } => {
@@ -500,14 +676,24 @@ impl Incoming {
         };
         let mut json = Vec::new();
         copy(&mut stream, &mut json, size, lost, lost, &mut |_| true)?;
-        Ok(Self {
+        Ok(Incoming {
             stream,
-            code: code.clone(),
             list: Arc::new(Listing::read(&json, limits)?),
             limits,
         })
     }
+}
 
+/// A project that the other computer is ready to send. Its list of contents is
+/// here and was checked.
+#[derive(Debug)]
+pub struct Incoming {
+    stream: Client,
+    list: Arc<Listing>,
+    limits: Limits,
+}
+
+impl Incoming {
     pub fn list(&self) -> &Arc<Listing> {
         &self.list
     }
@@ -541,9 +727,12 @@ impl Incoming {
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<Bundle> {
         say(&mut self.stream, &Message::Send)?;
-        let Message::Bundle { size: total } = hear_answer(&mut self.stream)? else {
+        let Message::Bundle { size, secret } = hear_answer(&mut self.stream)? else {
             return Err(Error::ConnectionLost);
         };
+        let total = size;
+        let secret = unhex(&secret).and_then(|s| s.try_into().ok());
+        let secret = passphrase(secret.ok_or(Error::ConnectionLost)?)?;
         // What cannot be compressed gets a little larger.
         let limit = self.limits.size.saturating_add(self.limits.size / 10);
         let limit = limit.saturating_add(MAX_MANIFEST);
@@ -567,7 +756,7 @@ impl Incoming {
         // Everything has arrived, so a failure here changes nothing.
         let _ = self.stream.flush();
         let name = Path::new("what the other computer sent");
-        let bundle = Bundle::from_file(file, name, passphrase(self.code.secret)?, self.limits)?;
+        let bundle = Bundle::from_file(file, name, secret, self.limits)?;
         if !bundle.has_list(&self.list) {
             let reason = "its contents are not the ones that were shown";
             return Err(Error::UnsafeBundle(reason.into()));
@@ -601,7 +790,7 @@ mod tests {
             secret: [7; 16],
         };
         let mut offer = package.offer(&[Ipv4Addr::LOCALHOST]).unwrap();
-        let code = offer.code().clone();
+        let (number, address) = (offer.number().clone(), offer.address());
         let sender = thread::spawn(move || offer.serve(&mut Yes));
         let folder = tempfile::tempdir().unwrap();
         let state = StateDir::new(folder.path());
@@ -609,8 +798,10 @@ mod tests {
             entries: 10,
             size: 1000,
         };
-        let result =
-            Incoming::connect(&code, "B", limits).and_then(|i| i.fetch(&state, &mut |_, _| true));
+        let result = Receiver::new(Some(address))
+            .connect(&number)
+            .and_then(|partner| partner.ask("B", limits))
+            .and_then(|i| i.fetch(&state, &mut |_, _| true));
         if result.is_ok() || !matches!(result, Err(Error::UnsafeBundle(_))) {
             // Otherwise it still waits for another try.
             let _ = sender.join();
@@ -660,6 +851,125 @@ mod tests {
         assert!(get(&bytes, &good).is_ok());
         let other = list("2026-01-02T00:00:00Z");
         assert!(matches!(get(&bytes, &other), Err(Error::UnsafeBundle(_))));
+    }
+
+    fn number(text: &str) -> Number {
+        text.parse().unwrap()
+    }
+
+    /// Accepts connections on a port of this computer.
+    fn listen() -> (TcpListener, SocketAddrV4) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+    }
+
+    #[test]
+    fn someone_who_only_pretends_to_send_learns_nothing() {
+        let (listener, address) = listen();
+        let fake = thread::spawn(move || {
+            let config = secure::server_config().unwrap();
+            let guess = Lock::new(&number("111111")).unwrap();
+            for _ in 0..MAX_WRONG {
+                let (stream, _) = listener.accept().unwrap();
+                let mut stream = secure::accept(Arc::clone(&config), stream).unwrap();
+                let connection = secure::binding(&stream.conn).unwrap();
+                let Ok(Message::Hello { start }) = hear(&mut stream) else {
+                    panic!("no start");
+                };
+                let (_, start) = guess.answer(&start, &connection).unwrap();
+                say(&mut stream, &Message::Hello { start }).unwrap();
+                // No proof, and not even the name of the computer.
+                assert!(matches!(hear(&mut stream), Ok(Message::WrongNumber)));
+                assert!(matches!(hear(&mut stream), Err(Error::ConnectionLost)));
+            }
+            listener
+        });
+        let mut receiver = Receiver::new(Some(address));
+        let mut connect = || receiver.connect(&number("123456")).map(drop).unwrap_err();
+        assert!(matches!(connect(), Error::WrongNumber));
+        assert!(matches!(connect(), Error::WrongNumber));
+        // Every try counts, so there is an end.
+        assert!(matches!(connect(), Error::TooManyTries));
+        let listener = fake.join().unwrap();
+        assert!(matches!(connect(), Error::TooManyTries));
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "it does not even connect");
+    }
+
+    /// Passes everything on between two computers that have the same number.
+    #[test]
+    fn someone_in_the_middle_is_noticed() {
+        let (sender, sender_address) = listen();
+        let (middle, middle_address) = listen();
+        let tries = Arc::new(Tries::default());
+        let config = secure::server_config().unwrap();
+        let own_config = secure::server_config().unwrap();
+        let counted = Arc::clone(&tries);
+        let sender = thread::spawn(move || {
+            let (stream, _) = sender.accept().unwrap();
+            let lock = Lock::new(&number("123456")).unwrap();
+            get_to_know(config, stream, &lock, &counted).map(drop)
+        });
+        let middle = thread::spawn(move || {
+            let (stream, _) = middle.accept().unwrap();
+            let mut receiver = secure::accept(own_config, stream).unwrap();
+            let stream = TcpStream::connect(sender_address).unwrap();
+            let mut sender = secure::connect(stream).unwrap();
+            say(&mut sender, &hear(&mut receiver).unwrap()).unwrap();
+            say(&mut receiver, &hear(&mut sender).unwrap()).unwrap();
+            say(&mut sender, &hear(&mut receiver).unwrap()).unwrap();
+        });
+        let result = Receiver::new(Some(middle_address)).connect(&number("123456"));
+        assert!(matches!(result.map(drop), Err(Error::WrongNumber)));
+        assert!(matches!(sender.join().unwrap(), Err(Error::WrongNumber)));
+        assert_eq!(tries.wrong(), 1);
+        middle.join().unwrap();
+    }
+
+    /// Takes the answer of the sender, and leaves to check a guess with it.
+    #[test]
+    fn someone_who_leaves_early_has_used_a_try() {
+        let (listener, address) = listen();
+        let tries = Tries::default();
+        let lock = Lock::new(&number("123456")).unwrap();
+        let config = secure::server_config().unwrap();
+        for visitor in 1..=5 {
+            thread::scope(|scope| {
+                let sender = scope.spawn(|| {
+                    let (stream, _) = listener.accept().unwrap();
+                    get_to_know(Arc::clone(&config), stream, &lock, &tries).map(drop)
+                });
+                let stream = TcpStream::connect(address).unwrap();
+                let mut stream = secure::connect(stream).unwrap();
+                let guess = number("111111");
+                let (_, start) = Key::start(&guess).unwrap();
+                say(&mut stream, &Message::Hello { start }).unwrap();
+                let got_answer = matches!(hear(&mut stream), Ok(Message::Hello { .. }));
+                assert_eq!(got_answer, visitor <= MAX_WRONG);
+                drop(stream);
+                assert!(sender.join().unwrap().is_err());
+            });
+        }
+        assert_eq!(tries.wrong(), MAX_WRONG);
+    }
+
+    #[test]
+    fn visitors_at_the_same_time_do_not_get_more_tries() {
+        let tries = Tries::default();
+        let open: Vec<_> = (0..30).filter_map(|_| tries.begin()).collect();
+        assert_eq!(open.len(), MAX_WRONG as usize);
+        assert_eq!(tries.wrong(), 0);
+        drop(open);
+        assert_eq!(tries.wrong(), MAX_WRONG);
+        assert!(tries.begin().is_none());
+
+        // The right one does not count, so a lost connection is no problem.
+        let tries = Tries::default();
+        for _ in 0..10 {
+            tries.begin().unwrap().was_right();
+        }
+        assert_eq!(tries.wrong(), 0);
     }
 
     #[test]

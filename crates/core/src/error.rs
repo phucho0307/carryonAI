@@ -156,10 +156,15 @@ pub enum Error {
     NoSetup,
     #[error("this computer is not connected to a network")]
     NoNetwork,
-    #[error("this is not a code from '{APP_NAME} send', or it has a typing mistake")]
-    InvalidCode,
-    #[error("the other computer has a newer version of {APP_NAME}. Update {APP_NAME} here first")]
-    NewerCode,
+    #[error("the number from '{APP_NAME} send' has 6 digits")]
+    InvalidNumber,
+    #[error("this is not the number on the other computer")]
+    WrongNumber,
+    #[error(
+        "the number was wrong too often, so it does not work any more. Nothing was sent. Run \
+         '{APP_NAME} send' again to get a new one"
+    )]
+    TooManyTries,
     #[error(
         "the other computer is not in the same network. Connect both to the same Wi-Fi, and try \
          again"
@@ -168,17 +173,23 @@ pub enum Error {
     #[error(
         "the other computer did not answer. Check that both are in the same Wi-Fi, that \
          '{APP_NAME} send' still runs there, and that its firewall lets {APP_NAME} through. Guest \
-         networks often keep computers apart"
+         networks often keep computers apart. If nothing helps, add --from with the address that \
+         the other computer shows"
     )]
     Unreachable,
+    #[error(
+        "several computers in this network are sending. Add --from with the address that the \
+         right one shows"
+    )]
+    SeveralSenders,
     #[error("the connection to the other computer ended")]
     ConnectionLost,
     #[error("the other computer said no")]
     Refused,
     #[error("the other computer is already sending to someone else")]
     AlreadySending,
-    #[error("nobody used the code in time")]
-    CodeExpired,
+    #[error("nobody used the number in time")]
+    NumberExpired,
     #[error("the encrypted connection could not be set up")]
     Encryption,
     #[error("could not write the bundle")]

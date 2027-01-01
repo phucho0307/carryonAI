@@ -5,7 +5,7 @@ mod common;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,12 +13,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use carryon_core::pack::{self, Limits};
-use carryon_core::share::{Code, Event, Host, Incoming, Offer, Outcome, Package};
+use carryon_core::share::{
+    Event, Host, Incoming, MAX_WRONG, Number, Offer, Outcome, Package, Receiver,
+};
 use carryon_core::state::StateDir;
 use carryon_core::unpack::{self, ChatAction};
 use carryon_core::{Error, Result, undo};
 use common::{ENV_SECRET, Lab};
-use sha2::{Digest, Sha256};
 
 const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 
@@ -29,6 +30,8 @@ struct Person {
     answer: Option<bool>,
     asked: Arc<Mutex<Vec<String>>>,
     lost: Arc<AtomicUsize>,
+    /// How many tries were left after each wrong number.
+    left: Arc<Mutex<Vec<u32>>>,
 }
 
 impl Person {
@@ -42,8 +45,12 @@ impl Person {
 
 impl Host for Person {
     fn event(&mut self, event: Event) {
-        if event == Event::Lost {
-            self.lost.fetch_add(1, Ordering::SeqCst);
+        match event {
+            Event::Lost => {
+                self.lost.fetch_add(1, Ordering::SeqCst);
+            }
+            Event::WrongNumber { left } => self.left.lock().unwrap().push(left),
+            _ => {}
         }
     }
 
@@ -62,16 +69,37 @@ fn offer(lab: &Lab) -> Offer {
     package.offer(&[Ipv4Addr::LOCALHOST]).unwrap()
 }
 
-/// Starts to send, and returns the text of the QR code.
+/// What the person at the receiver knows.
+#[derive(Clone)]
+struct Code {
+    number: Number,
+    address: SocketAddrV4,
+}
+
+/// Starts to send, and returns what the screen shows.
 fn start(lab: &Lab, person: &Person) -> (Code, JoinHandle<Result<Outcome>>) {
     let mut offer = offer(lab);
-    let code = offer.code().qr_text().parse().unwrap();
+    let code = Code {
+        number: offer.number().shown().parse().unwrap(),
+        address: offer.address(),
+    };
     let mut person = person.clone();
     (code, thread::spawn(move || offer.serve(&mut person)))
 }
 
 fn connect(code: &Code) -> Result<Incoming> {
-    Incoming::connect(code, "laptop B", Limits::default())
+    let partner = Receiver::new(Some(code.address)).connect(&code.number)?;
+    partner.ask("laptop B", Limits::default())
+}
+
+/// Another number than this one.
+fn wrong(code: &Code) -> Code {
+    let digits = code.number.shown().replace(' ', "");
+    let other = (digits.parse::<u32>().unwrap() + 1) % 1_000_000;
+    Code {
+        number: format!("{other:06}").parse().unwrap(),
+        address: code.address,
+    }
 }
 
 fn files_in(dir: &Path) -> Vec<String> {
@@ -167,7 +195,7 @@ fn both_people_can_say_no() {
     let (code, sender) = start(&one, &person);
     assert!(matches!(connect(&code), Err(Error::Refused)));
     assert_eq!(sender.join().unwrap().unwrap(), Outcome::NotAllowed);
-    // The code does not work any more.
+    // The number does not work any more.
     assert!(matches!(connect(&code), Err(Error::Unreachable)));
 
     let (code, sender) = start(&one, &Person::who_says(true));
@@ -203,26 +231,19 @@ fn strangers_get_nothing_and_cannot_stop_it() {
     let (one, two) = (project(), Lab::new());
     let person = Person::who_says(true);
     let (code, sender) = start(&one, &person);
-    let bytes = bytes_of(&code);
-    let port = u16::from_be_bytes([bytes[1], bytes[2]]);
-
     // Silent, noisy, and wrong visitors.
     let silent: Vec<TcpStream> = (0..5)
-        .map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
+        .map(|_| TcpStream::connect(code.address).unwrap())
         .collect();
-    let mut noisy = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut noisy = TcpStream::connect(code.address).unwrap();
     noisy.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
     let mut answer = Vec::new();
     let _ = noisy.read_to_end(&mut answer);
     // Only a short message that this is not a secure connection.
     assert!(answer.len() < 20, "{answer:?}");
 
-    // Knows where it is and how to recognize it, but not the secret.
-    let guess = changed(&code, 19, b"a wrong secret..");
-    assert!(matches!(connect(&guess), Err(Error::ConnectionLost)));
-    // Someone else who answers at this address is not trusted with anything.
-    let other = changed(&code, 3, b"someone else ...");
-    assert!(matches!(connect(&other), Err(Error::Unreachable)));
+    // Knows where it is, but not the number.
+    assert!(matches!(connect(&wrong(&code)), Err(Error::WrongNumber)));
     assert!(person.asked.lock().unwrap().is_empty());
 
     let incoming = connect(&code).unwrap();
@@ -230,6 +251,32 @@ fn strangers_get_nothing_and_cannot_stop_it() {
     incoming.fetch(&state, &mut |_, _| true).unwrap();
     assert_eq!(sender.join().unwrap().unwrap(), Outcome::Sent);
     drop(silent);
+}
+
+#[test]
+fn a_number_cannot_be_guessed() {
+    let one = project();
+    let person = Person::who_says(true);
+    let (code, sender) = start(&one, &person);
+    for _ in 0..MAX_WRONG {
+        // A new visitor each time, who does not count for themselves.
+        let result = connect(&wrong(&code));
+        assert!(matches!(result, Err(Error::WrongNumber)), "{result:?}");
+    }
+    let result = sender.join().unwrap();
+    assert!(matches!(result, Err(Error::TooManyTries)), "{result:?}");
+    // Now the right one is of no use, and nobody was asked anything.
+    assert!(matches!(connect(&code), Err(Error::Unreachable)));
+    assert!(person.asked.lock().unwrap().is_empty());
+    let left = person.left.lock().unwrap().clone();
+    assert!(
+        left.iter().all(|l| *l > 0) && left.is_sorted_by(|a, b| a > b),
+        "{left:?}"
+    );
+
+    // The next time there is another number.
+    let again = offer(&one);
+    assert_ne!(again.number(), &code.number);
 }
 
 #[test]
@@ -255,46 +302,12 @@ fn never_connects_to_the_internet() {
     let far = Ipv4Addr::new(203, 0, 113, 9);
     assert!(matches!(package.offer(&[far]), Err(Error::NoNetwork)));
 
-    let code = offer(&lab).code().clone();
-    let far = changed(&code, 35, &far.octets());
+    let number: Number = "123456".parse().unwrap();
     let start = Instant::now();
+    let result = Receiver::new(Some(SocketAddrV4::new(far, 443))).connect(&number);
     assert!(matches!(
-        connect(&far),
+        result.map(drop),
         Err(Error::OtherNetwork | Error::NoNetwork)
     ));
     assert!(start.elapsed() < Duration::from_secs(2));
-}
-
-const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-/// What the code holds: version, port, fingerprint, secret, and addresses.
-fn bytes_of(code: &Code) -> Vec<u8> {
-    let text = code.qr_text();
-    let bits: String = text["CARRYON:".len()..]
-        .bytes()
-        .map(|c| format!("{:05b}", LETTERS.iter().position(|l| *l == c).unwrap()))
-        .collect();
-    let mut bytes: Vec<u8> = (0..bits.len() / 8)
-        .map(|i| u8::from_str_radix(&bits[i * 8..i * 8 + 8], 2).unwrap())
-        .collect();
-    // The checksum.
-    bytes.pop();
-    bytes
-}
-
-/// The same code with other bytes at one place, and a correct checksum.
-fn changed(code: &Code, at: usize, new: &[u8]) -> Code {
-    let mut bytes = bytes_of(code);
-    bytes[at..at + new.len()].copy_from_slice(new);
-    bytes.push(Sha256::digest(&bytes)[0]);
-    let bits: String = bytes.iter().map(|b| format!("{b:08b}")).collect();
-    let text: String = bits
-        .as_bytes()
-        .chunks(5)
-        .map(|c| {
-            let c = std::str::from_utf8(c).unwrap();
-            char::from(LETTERS[usize::from_str_radix(&format!("{c:0<5}"), 2).unwrap()])
-        })
-        .collect();
-    text.parse().unwrap()
 }

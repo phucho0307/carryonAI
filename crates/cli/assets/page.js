@@ -1,11 +1,9 @@
 "use strict";
 // Talks only to carryon on this computer.
 const $ = (id) => document.getElementById(id);
-const FRAME_WIDTH = 1280;
 let key = null;
 let seen = -1;
 let ended = false;
-let camera = null;
 
 const show = (id, on) => { $(id).hidden = !on; };
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -20,22 +18,9 @@ async function call(path, body, type = "text/plain") {
 
 function stop(title, text) {
   ended = true;
-  stopCamera();
-  for (const id of ["show", "scan", "ask", "progress", "problem", "details"]) show(id, false);
+  for (const id of ["show", "type", "ask", "progress", "problem", "details"]) show(id, false);
   $("title").textContent = title;
   $("text").textContent = text;
-}
-
-function draw(rows) {
-  const quiet = 4, size = rows.length + quiet * 2, scale = 12;
-  const canvas = $("qr"), pen = canvas.getContext("2d");
-  canvas.width = canvas.height = size * scale;
-  pen.fillStyle = "#fff";
-  pen.fillRect(0, 0, canvas.width, canvas.height);
-  pen.fillStyle = "#000";
-  rows.forEach((row, y) => [...row].forEach((c, x) => {
-    if (c === "1") pen.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
-  }));
 }
 
 function problem(text) {
@@ -43,70 +28,24 @@ function problem(text) {
   show("problem", Boolean(text));
 }
 
-async function startCamera() {
-  if (camera) return;
-  camera = "starting";
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false, video: { width: { ideal: 1280 }, height: { ideal: 720 } },
-    });
-    if (camera !== "starting") { stream.getTracks().forEach((t) => t.stop()); return; }
-    camera = stream;
-    $("camera").srcObject = stream;
-    await $("camera").play();
-    look(stream);
-  } catch {
-    camera = "none";
-    show("camera", false);
-    problem("The camera cannot be used here. Allow it in the browser and reload this page, or type the code.");
-  }
-}
-
-function stopCamera() {
-  if (camera && camera.getTracks) camera.getTracks().forEach((t) => t.stop());
-  camera = null;
-  $("camera").srcObject = null;
-}
-
-// Sends grey pictures to carryon, which looks for the code. Nothing is kept.
-async function look(stream) {
-  const video = $("camera"), canvas = $("frame");
-  const pen = canvas.getContext("2d", { willReadFrequently: true });
-  while (camera === stream && !ended) {
-    const width = Math.min(FRAME_WIDTH, video.videoWidth);
-    const height = Math.round(video.videoHeight * width / video.videoWidth);
-    if (width > 0 && height > 0) {
-      canvas.width = width;
-      canvas.height = height;
-      pen.drawImage(video, 0, 0, width, height);
-      const colors = pen.getImageData(0, 0, width, height).data;
-      const grey = new Uint8Array(width * height);
-      for (let i = 0; i < grey.length; i++) {
-        grey[i] = (colors[i * 4] * 2 + colors[i * 4 + 1] * 5 + colors[i * 4 + 2]) >> 3;
-      }
-      try {
-        await call(`/frame/${width}`, grey, "application/octet-stream");
-      } catch { /* The next look at the state says what happened. */ }
-    }
-    await sleep(120);
-  }
-}
-
 function render(state) {
   $("title").textContent = state.title;
   $("text").textContent = state.text;
   problem(state.problem);
   show("show", state.view === "show");
-  show("scan", state.view === "scan");
+  show("type", state.view === "type");
   show("ask", state.view === "ask");
   show("progress", state.view === "busy");
   show("details", Boolean(state.details));
   $("details").textContent = state.details ?? "";
   if (state.view === "show") {
-    draw(state.modules);
-    $("typed").textContent = state.typed;
+    $("digits").textContent = state.digits;
+    $("command").textContent = state.command;
   }
-  if (state.view === "scan") startCamera(); else stopCamera();
+  if (state.view === "type") {
+    $("number").focus();
+    $("number").select();
+  }
   if (state.view === "ask") {
     $("yes").textContent = state.yes;
     $("no").textContent = state.no;
@@ -128,7 +67,7 @@ $("yes").addEventListener("click", () => answer(true));
 $("no").addEventListener("click", () => answer(false));
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  try { await call("/code", $("code").value); } catch { /* See above. */ }
+  try { await call("/number", $("number").value); } catch { /* See above. */ }
 });
 
 async function main() {

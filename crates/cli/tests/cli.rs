@@ -41,16 +41,21 @@ fn start(lab: &Lab, args: &[&str]) -> Child {
         .unwrap()
 }
 
-/// Starts to send, and returns the code that it shows.
-fn start_to_send(lab: &Lab, args: &[&str]) -> (Child, String) {
+/// Starts to send, and returns the number and the address that it shows.
+fn start_to_send(lab: &Lab, args: &[&str]) -> (Child, String, String) {
     let mut child = start(lab, &[&["send", "--no-browser"], args].concat());
     let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
-    lines
-        .find(|l| l.as_ref().unwrap().contains("type this there"))
-        .expect("it shows a code")
-        .unwrap();
-    let code = lines.next().unwrap().unwrap().trim().to_owned();
-    (child, code)
+    let mut after = |text: &str| {
+        lines
+            .find(|l| l.as_ref().unwrap().contains(text))
+            .expect("it shows a number")
+            .unwrap()
+    };
+    after("type this number there");
+    let number = after(" ").trim().to_owned();
+    let address = after("receive --from");
+    let address = address.rsplit(' ').next().unwrap().to_owned();
+    (child, number, address)
 }
 
 fn text(out: &Output) -> String {
@@ -521,31 +526,42 @@ fn really_gets_a_project_ready() {
 #[test]
 fn sends_a_project_to_another_computer() {
     let (one, two) = (full_lab(), Lab::new());
-    let (sender, code) = start_to_send(&one, &["--yes"]);
-    let receive = |args: &[&str], code: &str| {
-        let args = [&["receive", "--no-browser", "--no-setup"], args].concat();
-        carryon_with_input(&two, &args, &format!("{code}\n"))
+    let (sender, number, address) = start_to_send(&one, &["--yes"]);
+    let receive = |args: &[&str], number: &str, address: &str| {
+        let usual = ["receive", "--no-browser", "--no-setup", "--from", address];
+        let args = [&usual, args].concat();
+        carryon_with_input(&two, &args, &format!("{number}\n"))
     };
-    let wrong = receive(&["--yes"], "1234-5678");
+    let wrong = receive(&["--yes"], "1234-5678", &address);
     assert_eq!(wrong.status.code(), Some(1));
-    assert!(text(&wrong).contains("typing mistake"));
+    assert!(text(&wrong).contains("has 6 digits"));
+    let other = if number == "111 111" {
+        "222222"
+    } else {
+        "111111"
+    };
+    let wrong = receive(&["--yes"], other, &address);
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(text(&wrong).contains("not the number"), "{}", text(&wrong));
 
-    // Nothing happens without an answer, and the code still works after that.
-    let unsure = receive(&[], &code);
+    // Nothing happens without an answer, and the number still works after that.
+    let unsure = receive(&[], &number, &address);
     assert_eq!(unsure.status.code(), Some(1));
     assert!(text(&unsure).contains("Add --yes"), "{}", text(&unsure));
     let target = two.project.join("My app é");
     assert!(!target.exists());
 
-    let out = receive(&["--yes"], &code.to_lowercase());
+    let out = receive(&["--yes"], &number.replace(' ', ""), &address);
     let shown = text(&out);
     assert!(out.status.success(), "{shown}");
     assert_no_secrets(&shown);
     for expected in [A, B, ".env", "claude --resume", "carryon undo"] {
         assert!(shown.contains(expected), "{expected} missing in:\n{shown}");
     }
-    // The code is a secret, and there is no file to delete.
-    assert!(!shown.contains(&code) && !shown.contains(".carryon file"));
+    // The number is a secret, and there is no file to delete.
+    let digits = number.replace(' ', "");
+    assert!(!shown.contains(&number) && !shown.contains(&digits));
+    assert!(!shown.contains(".carryon file"));
     let env = fs::read_to_string(target.join(".env")).unwrap();
     assert!(env.contains(ENV_SECRET));
     let sent = sender.wait_with_output().unwrap();
@@ -553,9 +569,9 @@ fn sends_a_project_to_another_computer() {
     assert!(text(&sent).contains("The other laptop has everything now"));
 
     // Again, now that everything is there.
-    let (sender, code) = start_to_send(&one, &["--yes"]);
+    let (sender, number, address) = start_to_send(&one, &["--yes"]);
     let args = ["--yes", "--to", target.to_str().unwrap()];
-    let again = text(&receive(&args, &code));
+    let again = text(&receive(&args, &number, &address));
     assert!(again.contains("nothing to change"), "{again}");
     assert!(sender.wait_with_output().unwrap().status.success());
     assert!(carryon(&two, &["undo", "--yes"]).status.success());
@@ -565,9 +581,9 @@ fn sends_a_project_to_another_computer() {
 #[test]
 fn does_not_send_without_an_answer() {
     let (one, two) = (full_lab(), Lab::new());
-    let (sender, code) = start_to_send(&one, &[]);
-    let args = ["receive", "--no-browser", "--yes"];
-    let out = carryon_with_input(&two, &args, &code);
+    let (sender, number, address) = start_to_send(&one, &[]);
+    let args = ["receive", "--no-browser", "--yes", "--from", &address];
+    let out = carryon_with_input(&two, &args, &number);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out).contains("the other computer said no"));
     let sent = sender.wait_with_output().unwrap();
@@ -584,9 +600,9 @@ fn a_name_from_elsewhere_does_not_choose_a_hidden_folder() {
         project: hidden,
         ..one
     };
-    let (mut sender, code) = start_to_send(&hidden, &["--yes"]);
-    let args = ["receive", "--no-browser", "--yes"];
-    let out = carryon_with_input(&two, &args, &code);
+    let (mut sender, number, address) = start_to_send(&hidden, &["--yes"]);
+    let args = ["receive", "--no-browser", "--yes", "--from", &address];
+    let out = carryon_with_input(&two, &args, &number);
     assert!(text(&out).contains("with --to"), "{}", text(&out));
     assert!(!two.project.join(".ssh").exists());
     sender.kill().unwrap();
@@ -627,4 +643,19 @@ fn new_rules_for_line_endings_count_from_the_start() {
     let out = carryon(&two, &["undo", "--yes"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(!target.exists());
+}
+
+/// The reason for the exception in `.cargo/audit.toml`. The program of a test
+/// says which files it was made from, on Linux.
+#[test]
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn a_weak_library_is_not_in_the_program() {
+    let program = fs::read(env!("CARGO_BIN_EXE_carryon")).unwrap();
+    let has = |name: &str| program.windows(name.len()).any(|w| w == name.as_bytes());
+    assert!(has("/opaque-ke-4."), "this test does not work any more");
+    assert!(
+        has("/elliptic-curve-0.13."),
+        "the exception may not be needed"
+    );
+    assert!(!has("/crypto-bigint-0.5."));
 }

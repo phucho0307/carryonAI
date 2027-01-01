@@ -21,9 +21,20 @@ passwords:
 
 ## Sending over Wi-Fi
 
-- The QR code is the key to your project. Do not show it on a shared screen, in a call, or in a photo.
-- Laptop A asks before it sends, and shows the name of the computer that has the code. Say no if it is
-  not yours. Any computer can call itself what it likes, so look at the other screen too.
+- The number on laptop A is the key to your project. Do not show it on a shared screen or in a call. It
+  is new every time, and stops working after 3 wrong tries, after a no, or after 15 minutes without use.
+  So a stranger in your Wi-Fi has a chance of 1 in 333,333 to guess it, and then still needs your
+  **Send**. Anyone in the network can use up the tries, and then you have to start again.
+- Laptop A asks before it sends, and shows the name of the computer that has the number. Say no if it
+  is not yours. Any computer can call itself what it likes, so look at the other screen too.
+- Laptop B asks your whole local network where laptop A is, and laptop A answers. Others can see that
+  `carryon` runs there, but not your name, the project, or the number.
+- Both laptops prove that they know the number with OPAQUE
+  ([RFC 9807](https://datatracker.ietf.org/doc/rfc9807/)), a method for passwords that are easy to
+  guess: someone who listens, or who answers instead of laptop A, cannot find out the number. The
+  program for it, [`opaque-ke`](https://github.com/facebook/opaque-ke), was audited by NCC Group in
+  2021. It has changed since then, and how `carryon` uses it was not audited. So it is not the only
+  protection: it runs inside an encrypted TLS 1.3 connection, and laptop A asks you in any case.
 - Others in the same Wi-Fi can see that two computers exchange data and how much, but not what. They
   can disturb the connection, but not read or change anything.
 - Laptop A only accepts connections while `carryon send` runs. Your firewall may ask you to allow it.

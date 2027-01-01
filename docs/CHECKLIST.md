@@ -10,13 +10,14 @@ that is on GitHub, not your most important one. It takes about 15 minutes.
 2. [ ] Change one file without committing, and make one commit without pushing.
 3. [ ] Run `carryon scan`. It shows the chat, the change, the commit, your libraries, and the names
    of your env files, but none of their values.
-4. [ ] Connect both laptops to the same Wi-Fi, and run `carryon send`. A page with a QR code opens. If
+4. [ ] Connect both laptops to the same Wi-Fi, and run `carryon send`. A page with a number opens. If
    the computer asks whether `carryon` may accept connections, allow it.
 
 **On laptop B**, with Claude Code installed and logged in
 
-5. [ ] In the folder with your projects, run `carryon receive`. A page opens and asks for the camera.
-6. [ ] Point the camera at laptop A. Laptop A asks whether to send to laptop B. Press **Send**.
+5. [ ] In the folder with your projects, run `carryon receive`. A page opens and asks for the number.
+6. [ ] Type the number. Laptop B finds laptop A by itself. Laptop A asks whether to send to laptop B.
+   Press **Send**.
 7. [ ] Laptop B shows the list, and the project folder does not exist yet. Press **Agree**.
 8. [ ] In the new folder, `git status` and `git log` show the change and the commit from step 2.
 9. [ ] It says "Everything is ready". The app starts with the command that was shown, or with your
@@ -41,9 +42,9 @@ If a step fails, write down the step, both systems, and the versions from `claud
 
 ## Still to test on real laptops
 
-- The camera in Safari, Edge, and Firefox, and with bright screens. If Safari does not allow it, type
-  the code, or open the link in Chrome or Firefox
-- Sending over real Wi-Fi, with the firewalls of macOS and Windows, and how fast it is
+- Whether laptop B finds laptop A in real Wi-Fi, with different routers and with the firewalls of macOS
+  and Windows. If it does not, use the line with `--from` that laptop A shows
+- Sending over real Wi-Fi, and how fast it is
 - macOS and Windows with real chats, and moving between two different systems
 - Real accounts, and the interactive screens of both tools
 - Chats with subagents, saved tool results, and memory

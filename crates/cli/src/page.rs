@@ -1,5 +1,5 @@
-//! A page in the browser of this computer. It shows what is going on, asks,
-//! and uses the camera. Other computers cannot open it, and neither can other
+//! A page in the browser of this computer. It shows what is going on, and asks.
+//! Other computers cannot open it, and neither can other
 //! pages, or other people who use this computer.
 
 use std::io::Read;
@@ -12,20 +12,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use carryon_core::Error;
-use carryon_core::share::Code;
+use carryon_core::share::Number;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const HTML: &str = include_str!("../assets/page.html");
 const STYLE: &str = include_str!("../assets/page.css");
 const SCRIPT: &str = include_str!("../assets/page.js");
-/// Larger than every picture that the page sends.
-const MAX_BODY: u64 = 4 << 20;
-const MAX_WIDTH: usize = 1920;
+/// Larger than everything that the page sends.
+const MAX_BODY: u64 = 4096;
 
 /// What a person did on the page.
 pub enum Input {
-    Code(Code),
+    Number(Number),
     Answer(bool),
 }
 
@@ -172,7 +171,7 @@ fn reply(status: u16, kind: &str, body: impl Into<Vec<u8>>) -> Reply {
         ("Cache-Control", "no-store"),
         ("Cross-Origin-Resource-Policy", "same-origin"),
         ("Cross-Origin-Opener-Policy", "same-origin"),
-        ("Permissions-Policy", "camera=(self), microphone=()"),
+        ("Permissions-Policy", "camera=(), microphone=()"),
         ("Referrer-Policy", "no-referrer"),
         ("X-Content-Type-Options", "nosniff"),
         ("X-Frame-Options", "DENY"),
@@ -273,37 +272,28 @@ impl Shared {
                 }
                 Ok(reply(200, "text/plain", ""))
             }
-            ["", "code"] => {
-                self.take_code(text()?.parse(), inputs);
-                Ok(reply(200, "text/plain", ""))
-            }
-            ["", "frame", width] => {
-                let width = width.parse().map_err(|_| 400u16)?;
-                if self.state().view["view"] == "scan"
-                    && let Some(code) = find_code(&body, width)
-                {
-                    self.take_code(code, inputs);
-                }
+            ["", "number"] => {
+                self.take_number(text()?.parse(), inputs);
                 Ok(reply(200, "text/plain", ""))
             }
             _ => Err(404),
         }
     }
 
-    fn take_code(&self, code: Result<Code, Error>, inputs: &Sender<Input>) {
-        match code {
-            Ok(code) => {
-                let _ = inputs.send(Input::Code(code));
-            }
-            Err(e) => {
-                let mut state = self.state();
-                let problem = Value::from(sentence(&e.to_string()));
-                if state.view["view"] == "scan" && state.view["problem"] != problem {
-                    state.view["problem"] = problem;
-                    state.number += 1;
-                }
-            }
+    /// Only while it is asked for, because every wrong one counts.
+    fn take_number(&self, number: Result<Number, Error>, inputs: &Sender<Input>) {
+        let mut state = self.state();
+        if state.view["view"] != "type" {
+            return;
         }
+        match number {
+            Ok(number) => {
+                state.view = json!({"view": "busy", "title": "…", "text": "", "percent": null});
+                let _ = inputs.send(Input::Number(number));
+            }
+            Err(e) => state.view["problem"] = sentence(&e.to_string()).into(),
+        }
+        state.number += 1;
     }
 }
 
@@ -312,23 +302,6 @@ pub fn sentence(text: &str) -> String {
     let mut letters = text.chars();
     let first = letters.next().map(|c| c.to_uppercase().to_string());
     format!("{}{}.", first.unwrap_or_default(), letters.as_str())
-}
-
-/// Looks for a code in a grey picture. Other QR codes do not count.
-pub fn find_code(grey: &[u8], width: usize) -> Option<Result<Code, Error>> {
-    if width == 0 || width > MAX_WIDTH || !grey.len().is_multiple_of(width) {
-        return None;
-    }
-    let height = grey.len() / width;
-    let mut picture =
-        rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| grey[y * width + x]);
-    let found = picture.detect_grids();
-    let mut texts = found.iter().filter_map(|g| g.decode().ok());
-    texts.find_map(|(_, text)| match text.parse() {
-        Ok(code) => Some(Ok(code)),
-        Err(Error::NewerCode) => Some(Err(Error::NewerCode)),
-        Err(_) => None,
-    })
 }
 
 /// Whether a browser on this screen is likely to work.
@@ -364,9 +337,6 @@ mod tests {
     use std::net::TcpStream;
 
     use super::*;
-
-    /// Invented: port 51234 at 192.168.1.23.
-    const CODE: &str = "CARRYON:07424C1H68SK8D9P6WW3JRB2CDJ6ASK6C5NPA83KCNHQ4SBM41T6AY3MR2M025YX";
 
     /// Sends a request like a browser, or like something else.
     fn ask(page: &Page, host: &str, request: &str, headers: &str, body: &str) -> (u16, String) {
@@ -464,45 +434,20 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_code_can_be_corrected() {
+    fn a_number_can_be_corrected_and_counts_once() {
         let page = Page::new().unwrap();
         let key = open(&page).1;
-        page.show(json!({"view": "scan", "title": "Scan"}));
-        post(&page, "/code", &key, "hello");
+        post(&page, "/number", &key, "123456");
+        assert!(page.input(Duration::ZERO).unwrap().is_none(), "not asked");
+
+        page.show(json!({"view": "type", "title": "Type"}));
+        post(&page, "/number", &key, "12345");
         assert!(page.input(Duration::ZERO).unwrap().is_none());
-        assert!(
-            post(&page, "/state", &key, "1")
-                .1
-                .contains("typing mistake")
-        );
-    }
-
-    /// A picture of a QR code, darker and less sharp than a real one.
-    fn picture(text: &str) -> (Vec<u8>, usize) {
-        let code = qrcode::QrCode::new(text).unwrap();
-        let (size, scale, edge) = (code.width(), 5, 60);
-        let width = size * scale + edge * 2;
-        let colors = code.to_colors();
-        let mut out = vec![150u8; width * width];
-        for y in 0..size * scale {
-            for x in 0..size * scale {
-                if colors[y / scale * size + x / scale] == qrcode::Color::Dark {
-                    out[(y + edge) * width + x + edge] = 60;
-                }
-            }
-        }
-        (out, width)
-    }
-
-    #[test]
-    fn finds_only_its_own_codes() {
-        let (grey, width) = picture("https://example.com/");
-        assert!(find_code(&grey, width).is_none());
-        assert!(find_code(&[], 0).is_none());
-        assert!(find_code(&[0; 10], 3).is_none());
-        assert!(find_code(&[0; 10], 5000).is_none());
-        let (grey, width) = picture(CODE);
-        let code = find_code(&grey, width).unwrap().unwrap();
-        assert_eq!(code.qr_text(), CODE);
+        assert!(post(&page, "/state", &key, "1").1.contains("has 6 digits"));
+        post(&page, "/number", &key, "123 456");
+        post(&page, "/number", &key, "123 456");
+        let input = page.input(Duration::ZERO).unwrap();
+        assert!(matches!(input, Some(Input::Number(n)) if n.shown() == "123 456"));
+        assert!(page.input(Duration::ZERO).unwrap().is_none());
     }
 }

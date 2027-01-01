@@ -1,9 +1,10 @@
 # carryonAI
 
 `carryon` makes a project on laptop B the same as on laptop A, and ready to run: code, files,
-installed libraries, `.env` files, and your Claude Code and Codex chats. Laptop B scans a QR code from
-laptop A, both of you agree, and the project goes directly over your own Wi-Fi, encrypted. If laptop
-B lacks the right Node.js, Python, or packages, it gets those too. There is no cloud and no account.
+installed libraries, `.env` files, and your Claude Code and Codex chats. Laptop A shows a short
+number, you type it on laptop B, both of you agree, and the project goes directly over your own Wi-Fi,
+encrypted. If laptop B lacks the right Node.js, Python, or packages, it gets those too. There is no
+cloud and no account.
 
 **Status: in development.** It passes its automatic tests on Linux, macOS, and Windows, but nobody
 has tried it on real laptops yet. Keep your own copy of anything important, and see the
@@ -29,9 +30,9 @@ On laptop B, in the folder where you keep your projects:
 carryon receive
 ```
 
-Both open a page in your browser. Point the camera of laptop B at the QR code on laptop A. Then press
-**Send** on laptop A, look at the list on laptop B, and press **Agree**. Without a camera, type the
-code instead.
+Both open a page in your browser. Laptop A shows a number with 6 digits. Type it on laptop B, which
+finds laptop A by itself. Then press **Send** on laptop A, look at the list on laptop B, and press
+**Agree**.
 
 Then start your app as usual, with `carryon run` in front if it says so:
 
@@ -75,6 +76,7 @@ Useful options:
 
 - `carryon scan` shows what would be moved, and changes nothing.
 - `carryon receive --to <folder>` puts the project somewhere else.
+- `carryon receive --from <address>` helps when laptop A is not found. Laptop A shows its address.
 - `carryon send --no-browser` and `carryon receive --no-browser` stay in the terminal.
 - `carryon unpack … --dry-run` shows the plan, and changes nothing.
 - `carryon receive --no-setup` downloads and installs nothing, and shows the commands instead.

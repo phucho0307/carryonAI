@@ -14,20 +14,17 @@
 <p id="problem" role="alert" hidden></p>
 
 <section id="show" hidden>
-<canvas id="qr" role="img" aria-label="QR code for the other laptop"></canvas>
-<details><summary>The other laptop has no camera</summary>
-<p>Type this there:</p>
-<p id="typed" class="code"></p>
+<p id="digits"></p>
+<details><summary>The other laptop does not find this one</summary>
+<p>Run this there instead:</p>
+<p id="command" class="code"></p>
 </details>
 </section>
 
-<section id="scan" hidden>
-<video id="camera" muted playsinline></video>
-<canvas id="frame" hidden></canvas>
+<section id="type" hidden>
 <form id="form">
-<label for="code">No camera? Type the code from the other laptop:</label>
-<input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false">
-<button>Continue</button>
+<input id="number" aria-labelledby="title" inputmode="numeric" maxlength="20" autocomplete="off" spellcheck="false" placeholder="000 000">
+<button class="main">Continue</button>
 </form>
 </section>
 

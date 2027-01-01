@@ -1,6 +1,7 @@
 //! Sends a project directly to another computer in the same network.
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,11 +14,14 @@ use carryon_core::agent::AgentRoots;
 use carryon_core::bundle::Bundle;
 use carryon_core::manifest::Manifest;
 use carryon_core::pack;
-use carryon_core::share::{Code, Event, Host, Incoming, Outcome, Package, local_addresses};
+use carryon_core::share::{
+    Event, Host, Incoming, Number, Outcome, Package, Partner, Receiver as Connector,
+    local_addresses,
+};
 use carryon_core::state::StateDir;
 use carryon_core::unpack::{self, UnpackPlan};
 use carryon_core::{APP_NAME, Error, entry_path};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::output::{self, clean, size};
 use crate::page::{Input, Page, has_screen, open_browser, sentence};
@@ -133,89 +137,94 @@ impl Screen {
         }
     }
 
-    /// Shows how the other computer finds this one.
-    fn show_code(&self, out: &mut impl Write, code: &Code) -> Result<()> {
-        let modules = modules(&code.qr_text())?;
+    /// Shows what to do on the other computer.
+    fn show_number(
+        &self,
+        out: &mut impl Write,
+        number: &Number,
+        address: SocketAddrV4,
+        problem: Option<&str>,
+    ) -> Result<()> {
+        let number = number.shown();
         writeln!(
             out,
-            "\nOn the other laptop, in the same Wi-Fi, run:\n  {APP_NAME} receive\n"
-        )?;
-        if io::stdout().is_terminal() {
-            writeln!(out, "Then point its camera at this:\n")?;
-            draw(out, &modules)?;
-            writeln!(out)?;
-        }
-        writeln!(
-            out,
-            "Without a camera, type this there:\n  {}",
-            code.typed()
-        )?;
-        writeln!(
-            out,
-            "\nIf this computer asks whether {APP_NAME} may accept connections, allow it.\n\
+            "\nOn the other laptop, in the same Wi-Fi, run:\n  {APP_NAME} receive\n\n\
+             Then type this number there:\n\n  {number}\n\n\
+             If it does not find this laptop, run this there instead:\n  \
+             {APP_NAME} receive --from {address}\n\n\
+             If this computer asks whether {APP_NAME} may accept connections, allow it.\n\
              Waiting for the other laptop. Press Ctrl-C to stop."
         )?;
         out.flush()?;
         if let Self::Page(page) = self {
-            let rows: Vec<Value> = modules
-                .iter()
-                .map(|row| {
-                    let row = row.iter().map(|dark| if *dark { '1' } else { '0' });
-                    Value::from(row.collect::<String>())
-                })
-                .collect();
             page.show(json!({
                 "view": "show",
-                "title": "Scan this with the other laptop",
+                "title": "Type this number on the other laptop",
                 "text": format!(
-                    "Run \"{APP_NAME} receive\" there, and point its camera at this screen. Both \
-                     laptops have to be in the same Wi-Fi.\nIf this computer asks whether \
-                     {APP_NAME} may accept connections, allow it."
+                    "Run \"{APP_NAME} receive\" there. Both laptops have to be in the same Wi-Fi.\n\
+                     If this computer asks whether {APP_NAME} may accept connections, allow it."
                 ),
-                "modules": rows,
-                "typed": code.typed(),
+                "digits": number,
+                "command": format!("{APP_NAME} receive --from {address}"),
+                "problem": problem,
             }));
         }
         Ok(())
     }
 
-    /// Gets the code from the camera or the keyboard.
-    fn read_code(&mut self, out: &mut impl Write) -> Result<Code> {
+    /// Whether a person is there who can correct a mistake.
+    fn has_person(&self) -> bool {
+        matches!(self, Self::Page(_)) || io::stdin().is_terminal()
+    }
+
+    /// Gets the number that the other computer shows.
+    fn read_number(&mut self, out: &mut impl Write, problem: Option<&str>) -> Result<Number> {
         match self {
             Self::Page(page) => {
+                page.forget_inputs();
                 page.show(json!({
-                    "view": "scan",
-                    "title": "Point this camera at the other laptop",
+                    "view": "type",
+                    "title": "Type the number from the other laptop",
                     "text": format!(
-                        "Run \"{APP_NAME} send\" there first. It shows a QR code. The picture stays \
-                         on this computer."
+                        "Run \"{APP_NAME} send\" there first. It shows a number with 6 digits."
                     ),
+                    "problem": problem,
                 }));
+                if let Some(problem) = problem {
+                    writeln!(out, "{problem}")?;
+                    out.flush()?;
+                }
                 loop {
-                    if let Some(Input::Code(code)) = page.input(TICK)? {
-                        return Ok(code);
+                    if let Some(Input::Number(number)) = page.input(TICK)? {
+                        return Ok(number);
                     }
                 }
             }
-            Self::Terminal(lines) => loop {
-                writeln!(
-                    out,
-                    "Run \"{APP_NAME} send\" on the other laptop, and type the code that it shows:"
-                )?;
-                out.flush()?;
-                let line = loop {
-                    if let Some(line) = lines.next(TICK)? {
-                        break line;
-                    }
-                };
-                match line.parse() {
-                    Ok(code) => return Ok(code),
-                    Err(e) if io::stdin().is_terminal() => {
-                        writeln!(out, "{}", sentence(&Error::to_string(&e)))?;
-                    }
-                    Err(e) => return Err(e.into()),
+            Self::Terminal(lines) => {
+                if let Some(problem) = problem {
+                    writeln!(out, "{problem}")?;
                 }
-            },
+                loop {
+                    writeln!(
+                        out,
+                        "Run \"{APP_NAME} send\" on the other laptop, and type the number that it \
+                         shows:"
+                    )?;
+                    out.flush()?;
+                    let line = loop {
+                        if let Some(line) = lines.next(TICK)? {
+                            break line;
+                        }
+                    };
+                    match line.parse() {
+                        Ok(number) => return Ok(number),
+                        Err(e) if io::stdin().is_terminal() => {
+                            writeln!(out, "{}", sentence(&Error::to_string(&e)))?;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
         }
     }
 
@@ -258,50 +267,6 @@ impl Screen {
     }
 }
 
-fn modules(text: &str) -> Result<Vec<Vec<bool>>> {
-    let level = qrcode::EcLevel::M;
-    let code = qrcode::QrCode::with_error_correction_level(text, level)
-        .context("could not make the QR code")?;
-    let colors = code.to_colors();
-    let rows = colors.chunks(code.width());
-    Ok(rows
-        .map(|row| row.iter().map(|c| *c == qrcode::Color::Dark).collect())
-        .collect())
-}
-
-/// Draws a QR code with two dots per letter.
-fn draw(out: &mut impl Write, modules: &[Vec<bool>]) -> io::Result<()> {
-    const QUIET: usize = 3;
-    // The old console of Windows shows color codes as text. It is dark, so
-    // there the light dots are drawn.
-    let colors = !cfg!(windows) || std::env::var_os("WT_SESSION").is_some();
-    let size = modules.len() + QUIET * 2;
-    let is_dark = |x: usize, y: usize| {
-        let (Some(x), Some(y)) = (x.checked_sub(QUIET), y.checked_sub(QUIET)) else {
-            return false;
-        };
-        modules.get(y).and_then(|r| r.get(x)).copied() == Some(true)
-    };
-    for y in (0..size).step_by(2) {
-        let line: String = (0..size)
-            .map(
-                |x| match (is_dark(x, y) == colors, is_dark(x, y + 1) == colors) {
-                    (true, true) => '█',
-                    (true, false) => '▀',
-                    (false, true) => '▄',
-                    (false, false) => ' ',
-                },
-            )
-            .collect();
-        if colors {
-            writeln!(out, "  \x1b[38;5;16;48;5;231m{line}\x1b[0m")?;
-        } else {
-            writeln!(out, "  {line}")?;
-        }
-    }
-    Ok(())
-}
-
 /// The name that the other person sees for this computer.
 fn own_name() -> String {
     gethostname::gethostname().to_string_lossy().into_owned()
@@ -319,7 +284,8 @@ fn finish(screen: &Screen, result: Result<ExitCode>) -> Result<ExitCode> {
 struct Sending<'a, W> {
     out: &'a mut W,
     screen: &'a mut Screen,
-    code: Code,
+    number: Number,
+    address: SocketAddrV4,
     project: String,
     details: String,
     yes: bool,
@@ -330,16 +296,26 @@ struct Sending<'a, W> {
 }
 
 impl<W: Write> Sending<'_, W> {
+    fn show_number(&mut self, problem: Option<&str>) -> Result<()> {
+        self.screen
+            .show_number(self.out, &self.number, self.address, problem)
+    }
+
     fn try_event(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::Waiting => self.screen.show_code(self.out, &self.code)?,
+            Event::Waiting => self.show_number(None)?,
+            Event::WrongNumber { left } => {
+                let problem = format!(
+                    "Someone typed a wrong number. After {left} more, this number stops working."
+                );
+                writeln!(self.out, "\n{problem}")?;
+                self.show_number(Some(&problem))?;
+            }
             Event::Lost => {
                 self.asked = false;
-                writeln!(
-                    self.out,
-                    "\nThe connection ended. The same code still works, so try again."
-                )?;
-                self.screen.show_code(self.out, &self.code)?;
+                let problem = "The connection ended. The same number still works, so try again.";
+                writeln!(self.out, "\n{problem}")?;
+                self.show_number(Some(problem))?;
             }
             Event::Deciding => {
                 writeln!(self.out, "Now agree on the other laptop.")?;
@@ -370,7 +346,7 @@ impl<W: Write> Sending<'_, W> {
         if !self.asked {
             self.asked = true;
             self.percent = 0;
-            writeln!(self.out, "\n{name} has the code.")?;
+            writeln!(self.out, "\n{name} has the number.")?;
             if !self.yes {
                 let question = Question {
                     title: format!("Send {} to {name}?", self.project),
@@ -428,7 +404,8 @@ pub fn send(
         let mut details = Vec::new();
         output::plan(&mut details, &plan)?;
         let mut host = Sending {
-            code: offer.code().clone(),
+            number: offer.number().clone(),
+            address: offer.address(),
             project: clean(&plan.report.project.name),
             details: String::from_utf8_lossy(&details).into_owned(),
             out,
@@ -460,7 +437,7 @@ pub fn send(
             ),
             Outcome::NotAllowed => (
                 "Nothing was sent",
-                "The code does not work any more.",
+                "The number does not work any more.",
                 ExitCode::FAILURE,
             ),
         };
@@ -538,34 +515,61 @@ fn fetch(
 
 pub fn receive(
     out: &mut impl Write,
+    from: Option<SocketAddrV4>,
     to: Option<PathBuf>,
     place: PlaceArguments,
     yes: bool,
     no_browser: bool,
 ) -> Result<ExitCode> {
     let mut screen = Screen::open(out, no_browser)?;
-    let result = receive_with(out, &mut screen, to, &place, yes);
+    let result = receive_with(out, &mut screen, from, to, &place, yes);
     finish(&screen, result)
+}
+
+/// Finds the other computer, and lets the person correct mistakes.
+fn connect(
+    out: &mut impl Write,
+    screen: &mut Screen,
+    from: Option<SocketAddrV4>,
+) -> Result<Partner> {
+    let mut connector = Connector::new(from);
+    let mut problem = None;
+    loop {
+        let number = screen.read_number(out, problem.as_deref())?;
+        writeln!(out, "Looking for the other laptop...")?;
+        out.flush()?;
+        screen.busy("Looking for the other laptop…", "", None);
+        match connector.connect(&number) {
+            Ok(partner) => return Ok(partner),
+            Err(e @ (Error::WrongNumber | Error::Unreachable | Error::ConnectionLost))
+                if screen.has_person() =>
+            {
+                problem = Some(sentence(&e.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn receive_with(
     out: &mut impl Write,
     screen: &mut Screen,
+    from: Option<SocketAddrV4>,
     to: Option<PathBuf>,
     place: &PlaceArguments,
     yes: bool,
 ) -> Result<ExitCode> {
     let state = StateDir::from_env()?;
-    let code = screen.read_code(out)?;
+    let partner = connect(out, screen, from)?;
     let name = own_name();
-    writeln!(out, "Connecting. Press Send on the other laptop.")?;
+    writeln!(out, "Found it. Now press Send on the other laptop.")?;
     out.flush()?;
     screen.busy(
         "Now press Send on the other laptop",
         &format!("This laptop is called {name} there."),
         None,
     );
-    let mut incoming = Incoming::connect(&code, &name, place.limits())?;
+    let mut incoming = partner.ask(&name, place.limits())?;
 
     let target = match to {
         Some(to) => to,

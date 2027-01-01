@@ -1,0 +1,8 @@
+# Known problems that do not concern carryon. Each one needs a reason and a test.
+[advisories]
+ignore = [
+    # crypto-bigint 0.5 can reveal secrets through how long it takes. opaque-ke
+    # brings it along for curves that carryon does not use, and none of it ends
+    # up in the program. `a_weak_library_is_not_in_the_program` checks that.
+    "RUSTSEC-2026-0387",
+]

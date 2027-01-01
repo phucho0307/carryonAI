@@ -1,5 +1,8 @@
 //! An encrypted connection between two computers that know nothing about each
-//! other except the code: TLS 1.3 with a certificate that is made for one use.
+//! other yet: TLS 1.3 with a certificate that is made for one use.
+//!
+//! Until both have shown that they know the number, this connection can lead to
+//! anyone. So nothing but that proof goes through it before.
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -10,33 +13,29 @@ use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::version::TLS13;
 use rustls::{
-    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig,
-    ServerConnection, SignatureScheme, StreamOwned,
+    CertificateError, ClientConfig, ClientConnection, ConnectionCommon, DigitallySignedStruct,
+    ServerConfig, ServerConnection, SignatureScheme, StreamOwned,
 };
-use sha2::{Digest, Sha256};
 
 use crate::download::provider;
 use crate::{Error, Result};
 
 /// Longer than every pause in a working connection.
 pub(super) const PATIENCE: Duration = Duration::from_secs(30);
+/// Time for the two computers to show that they know the number. People have
+/// nothing to do in it.
+pub(super) const INTRODUCTION: Duration = Duration::from_secs(10);
 const NAME: &str = "carryon.invalid";
-const PROTOCOL: &[u8] = b"carryon/1";
+const PROTOCOL: &[u8] = b"carryon/2";
 
 pub(super) type Server = StreamOwned<ServerConnection, TcpStream>;
 pub(super) type Client = StreamOwned<ClientConnection, TcpStream>;
 
-fn fingerprint(certificate: &CertificateDer<'_>) -> [u8; 16] {
-    let hash: [u8; 32] = Sha256::digest(certificate).into();
-    std::array::from_fn(|i| hash[i])
-}
-
-/// Makes a new certificate, and returns how to recognize it.
-pub(super) fn server_config() -> Result<(Arc<ServerConfig>, [u8; 16])> {
+/// Makes a new certificate.
+pub(super) fn server_config() -> Result<Arc<ServerConfig>> {
     let failed = |_| Error::Encryption;
     let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).map_err(failed)?;
     let certificate = made.cert.der().clone();
-    let fingerprint = fingerprint(&certificate);
     let key = PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
     let mut config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&TLS13])
@@ -46,22 +45,43 @@ pub(super) fn server_config() -> Result<(Arc<ServerConfig>, [u8; 16])> {
         })
         .map_err(|_| Error::Encryption)?;
     config.alpn_protocols = vec![PROTOCOL.to_vec()];
-    Ok((Arc::new(config), fingerprint))
+    Ok(Arc::new(config))
+}
+
+/// A value that only the two ends of this connection can know, as RFC 9266
+/// describes. It is different in every connection.
+pub(super) fn binding<Data>(connection: &ConnectionCommon<Data>) -> Result<[u8; 32]> {
+    let label = b"EXPORTER-Channel-Binding";
+    connection
+        .export_keying_material([0; 32], label, Some(b""))
+        .map_err(|_| Error::Encryption)
 }
 
 pub(super) fn accept(config: Arc<ServerConfig>, stream: TcpStream) -> Result<Server> {
     prepare(&stream, PATIENCE)?;
     let connection = ServerConnection::new(config).map_err(|_| Error::Encryption)?;
-    Ok(StreamOwned::new(connection, stream))
+    let mut stream = StreamOwned::new(connection, stream);
+    complete(&mut stream.conn, &mut stream.sock)?;
+    Ok(stream)
 }
 
-/// Does not send anything yet. The first use fails unless the other computer
-/// has the certificate with this fingerprint.
-pub(super) fn connect(stream: TcpStream, expected: [u8; 16]) -> Result<Client> {
-    prepare(&stream, PATIENCE)?;
+/// Agrees on the keys of the connection. Before this there is no [`binding`].
+fn complete<Data>(connection: &mut ConnectionCommon<Data>, socket: &mut TcpStream) -> Result<()>
+where
+    Data: rustls::SideData,
+{
+    while connection.is_handshaking() {
+        let done = connection.complete_io(socket);
+        done.map_err(|_| Error::ConnectionLost)?;
+    }
+    Ok(())
+}
+
+/// Connects to anyone who answers.
+pub(super) fn connect(stream: TcpStream) -> Result<Client> {
+    prepare(&stream, INTRODUCTION)?;
     let provider = provider();
-    let verifier = Arc::new(OnlyThisOne {
-        expected,
+    let verifier = Arc::new(Anyone {
         provider: Arc::clone(&provider),
     });
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -75,7 +95,9 @@ pub(super) fn connect(stream: TcpStream, expected: [u8; 16]) -> Result<Client> {
     let name = ServerName::try_from(NAME).map_err(|_| Error::Encryption)?;
     let connection =
         ClientConnection::new(Arc::new(config), name).map_err(|_| Error::Encryption)?;
-    Ok(StreamOwned::new(connection, stream))
+    let mut stream = StreamOwned::new(connection, stream);
+    complete(&mut stream.conn, &mut stream.sock)?;
+    Ok(stream)
 }
 
 pub(super) fn prepare(stream: &TcpStream, patience: Duration) -> Result<()> {
@@ -88,28 +110,23 @@ pub(super) fn prepare(stream: &TcpStream, patience: Duration) -> Result<()> {
     set().map_err(|_: std::io::Error| Error::ConnectionLost)
 }
 
-/// Accepts one certificate, the one that the code describes. Names, dates, and
-/// authorities have no meaning for a certificate that is used once.
+/// Accepts every certificate, because nobody could vouch for this one. The
+/// number shows who is there, and [`binding`] ties it to this connection.
 #[derive(Debug)]
-struct OnlyThisOne {
-    expected: [u8; 16],
+struct Anyone {
     provider: Arc<CryptoProvider>,
 }
 
-impl ServerCertVerifier for OnlyThisOne {
+impl ServerCertVerifier for Anyone {
     fn verify_server_cert(
         &self,
-        certificate: &CertificateDer<'_>,
+        _: &CertificateDer<'_>,
         _: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if fingerprint(certificate) == self.expected {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(CertificateError::ApplicationVerificationFailure.into())
-        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(

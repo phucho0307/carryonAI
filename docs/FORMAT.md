@@ -117,28 +117,30 @@ may have at most 128 MiB. A single line of a chat may have at most 256 MiB.
 
 ## Sending over the local network
 
-`carryon send` sends the same format. Its passphrase is the secret from the code, as 32 hexadecimal
+`carryon send` sends the same format. Its passphrase is a random secret of 16 bytes, as 32 hexadecimal
 digits.
 
-The QR code holds `CARRYON:` and these bytes in Crockford's Base32, filled with zero bits at the end:
+**Finding the sender.** The receiver sends 32 bytes to the broadcast address of its networks, at the UDP
+ports 47815, 47816, and 47817: `carryon?`, the version in 1 byte, now 2, 8 random bytes, and zeros. The
+sender listens on the first of these ports that is free. It answers with 27 bytes: `carryon!`, the
+version, the same 8 random bytes, 8 random bytes of its own that stay the same while it runs, and its
+TCP port with the high byte first.
 
-| Bytes | |
-|---|---|
-| 1 | Version, now 1 |
-| 2 | Port, with the high byte first |
-| 16 | Start of the SHA-256 of the sender's certificate |
-| 16 | Secret |
-| 4 to 12 | One to three IPv4 addresses of the sender |
-| 1 | First byte of the SHA-256 of everything before |
+**Connection.** TLS 1.3 with the application protocol `carryon/2`, and any certificate. Messages are JSON
+after their length in 2 bytes, at most 4096 bytes long. Binary values are hexadecimal:
 
-The connection is TLS 1.3 with the application protocol `carryon/1`. Messages are JSON after their
-length in 2 bytes, at most 4096 bytes long:
-
-1. The receiver sends `hello` with its `name` and a `proof`: the SHA-256 of `carryon proof 1`, a zero
-   byte, and the secret, in hexadecimal.
-2. The sender answers `list` with a `size`, followed by `manifest.json`, or `no`.
-3. The receiver answers `send`, `nothing-new`, or `no`.
-4. The sender answers `bundle` with a `size`, followed by the encrypted bundle. The receiver ends with
-   `received`. The `manifest.json` in the bundle must be the one from step 2.
+1. Both sides use OPAQUE-3DH from RFC 9807 with ristretto255 and SHA-512, and without a slow function for
+   the password. The password is the number as 6 digits. The sender is the server and called
+   `carryon sender`, the receiver is the client and called `carryon receiver`, which is also the
+   identifier of its entry. The context is the 32 bytes of `tls-exporter` from RFC 9266. The sender
+   registers the receiver itself, with new keys every time.
+2. The receiver sends `hello` with the message KE1 as `start`. The sender answers the same with KE2, or
+   closes the connection when there were too many tries.
+3. The receiver sends `proof` with KE3, or `wrong-number`.
+4. The receiver sends its `name`.
+5. The sender answers `list` with a `size`, followed by `manifest.json`, or `no`.
+6. The receiver answers `send`, `nothing-new`, or `no`.
+7. The sender answers `bundle` with a `size` and the `secret`, followed by the encrypted bundle. The
+   receiver ends with `received`. The `manifest.json` in the bundle must be the one from step 5.
 
 While a person decides, a side sends `wait` every 2 seconds.

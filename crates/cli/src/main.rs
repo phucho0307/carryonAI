@@ -5,6 +5,7 @@ mod share;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 
@@ -42,21 +43,25 @@ enum Command {
         #[arg(long)]
         light: bool,
     },
-    /// Send the project to another computer in the same Wi-Fi. Shows a QR code
-    /// that the other computer scans.
+    /// Send the project to another computer in the same Wi-Fi. Shows a number to
+    /// type there.
     Send {
         #[command(flatten)]
         select: SelectArguments,
-        /// Send to the first computer that has the code, without asking.
+        /// Send to the first computer that has the number, without asking.
         #[arg(short, long)]
         yes: bool,
         /// Stay in the terminal, and do not open a page in the browser.
         #[arg(long)]
         no_browser: bool,
     },
-    /// Get a project from another computer in the same Wi-Fi. Scans the QR code
+    /// Get a project from another computer in the same Wi-Fi, with the number
     /// that 'carryon send' shows there.
     Receive {
+        /// Where the other computer is, if it is not found by itself. It shows
+        /// this address.
+        #[arg(long, value_name = "ADDRESS")]
+        from: Option<SocketAddrV4>,
         /// Project folder. The default is a folder with the name of the project,
         /// or the current folder if that is a project.
         #[arg(long, value_name = "PATH")]
@@ -66,7 +71,7 @@ enum Command {
         /// Do not ask for confirmation.
         #[arg(short, long)]
         yes: bool,
-        /// Stay in the terminal, and type the code instead of scanning it.
+        /// Stay in the terminal, and do not open a page in the browser.
         #[arg(long)]
         no_browser: bool,
     },
@@ -268,11 +273,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             no_browser,
         } => return share::send(&mut out, select, yes, no_browser),
         Command::Receive {
+            from,
             to,
             place,
             yes,
             no_browser,
-        } => return share::receive(&mut out, to, place, yes, no_browser),
+        } => return share::receive(&mut out, from, to, place, yes, no_browser),
         Command::Pack(arguments) => pack(&mut out, arguments)?,
         Command::Unpack(arguments) => return unpack(&mut out, arguments),
         Command::Setup { path, yes } => {

@@ -645,17 +645,27 @@ fn new_rules_for_line_endings_count_from_the_start() {
     assert!(!target.exists());
 }
 
-/// The reason for the exception in `.cargo/audit.toml`. The program of a test
-/// says which files it was made from, on Linux.
+/// The reason for the exception in `.cargo/audit.toml`.
 #[test]
 #[cfg(all(target_os = "linux", debug_assertions))]
 fn a_weak_library_is_not_in_the_program() {
-    let program = fs::read(env!("CARGO_BIN_EXE_carryon")).unwrap();
-    let has = |name: &str| program.windows(name.len()).any(|w| w == name.as_bytes());
-    assert!(has("/opaque-ke-4."), "this test does not work any more");
+    let names = Command::new("nm")
+        .arg(env!("CARGO_BIN_EXE_carryon"))
+        .output()
+        .unwrap();
+    let names = String::from_utf8(names.stdout).unwrap();
+    let has_function_of = |library: &str| {
+        names.lines().any(|name| {
+            // At the end is only where the compiler keeps it. It can be from
+            // another library.
+            let name = name.strip_suffix(library).unwrap_or(name);
+            name.contains(library)
+        })
+    };
+    assert!(has_function_of("9opaque_ke"), "this test does not work");
     assert!(
-        has("/elliptic-curve-0.13."),
-        "the exception may not be needed"
+        has_function_of("14elliptic_curve"),
+        "the exception may not be needed any more"
     );
-    assert!(!has("/crypto-bigint-0.5."));
+    assert!(!has_function_of("13crypto_bigint"));
 }
